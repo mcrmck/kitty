@@ -1,0 +1,432 @@
+// License: GPLv3 Copyright: 2026, Kovid Goyal, <kovid at kovidgoyal.net>
+
+package daemon
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/kovidgoyal/go-parallel"
+	"github.com/kovidgoyal/kitty/tools/cli"
+	"github.com/kovidgoyal/kitty/tools/tty"
+	"github.com/kovidgoyal/kitty/tools/utils/shlex"
+)
+
+var _ = fmt.Print
+
+type options struct {
+	Domain     string
+	Session    string
+	Name       string
+	Scrollback int
+}
+
+// The options of each command, GetOptionValues() wants a field for each option and only those
+type domain_options struct{ Domain string }
+type run_options struct{ Domain, Session, Name string }
+type serve_options struct {
+	Domain     string
+	Scrollback int
+}
+
+// Connect to the daemon of the domain, starting it if it is not running
+func connect(domain string, start bool) (net.Conn, error) {
+	path, err := socket_path(domain)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := net.Dial("unix", path)
+	if err == nil || !start {
+		return conn, err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(exe, "daemon", "serve", "--domain", domain)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Dir = "/"
+	if err = cmd.Start(); err != nil {
+		return nil, err
+	}
+	go func() { _ = cmd.Wait() }()
+	for range 100 {
+		if conn, err = net.Dial("unix", path); err == nil {
+			return conn, nil
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return nil, fmt.Errorf("The daemon did not start: %w", err)
+}
+
+// Connect and send the request, connecting again if the daemon closed the
+// connection without a response, which it does when it is exiting
+func connect_and_request(domain string, start bool, req request) (conn net.Conn, resp response, err error) {
+	for i := 0; ; i++ {
+		if conn, err = connect(domain, start); err != nil {
+			return
+		}
+		resp, err = request_response(conn, req)
+		if err == nil {
+			return
+		}
+		_ = conn.Close()
+		if resp.Error != "" || i > 20 || !(errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET)) {
+			return nil, resp, err
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// The modes a program can set in the terminal, reset: the alternate screen,
+// mouse tracking, focus, paste and color scheme reports, keyboard modes and
+// flags, the cursor, margins and the style
+const reset_terminal = "\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1016l\x1b[?2004l\x1b[?2031l\x1b[?2048l" +
+	"\x1b[?1l\x1b>\x1b[<99u\x1b[=0u\x1b[?25h\x1b[?7h\x1b[0 q\x1b7\x1b[r\x1b8\x1b[?6l\x1b[m"
+
+func request_response(conn net.Conn, req request) (resp response, err error) {
+	if err = write_json_frame(conn, frame_request, req); err != nil {
+		return
+	}
+	kind, payload, err := read_frame(conn, nil)
+	if err != nil {
+		return
+	}
+	if kind != frame_request {
+		return resp, fmt.Errorf("Unexpected frame from the daemon: %c", kind)
+	}
+	if err = json.Unmarshal(payload, &resp); err == nil && resp.Error != "" {
+		err = errors.New(resp.Error)
+	}
+	return
+}
+
+func term_size(term *tty.Term) (s win_size) {
+	if sz, err := term.GetSize(); err == nil {
+		s = win_size{Columns: sz.Col, Lines: sz.Row, Width: sz.Xpixel, Height: sz.Ypixel}
+	}
+	return
+}
+
+// Relay between the terminal and a window of the daemon, until the program
+// exits or another client attaches to it. Returns the exit status of the program.
+func attach(opts *options, req request) (rc int, err error) {
+	term, err := tty.OpenControllingTerm(tty.SetRaw)
+	if err != nil {
+		return 1, err
+	}
+	defer func() { _ = term.RestoreAndClose() }()
+	// What the program set in the terminal stays set when the program is
+	// detached from, or the daemon goes away, or the program crashed, and the
+	// terminal is used for other things after
+	msg := ""
+	defer func() { _ = term.WriteAllString(reset_terminal + msg) }()
+	req.Size = term_size(term)
+	var typed []byte
+	req.Terminal, typed = query_terminal(term)
+	conn, _, err := connect_and_request(opts.Domain, req.Cmd == "run", req)
+	if err != nil {
+		return 1, err
+	}
+	defer func() { _ = conn.Close() }()
+	if len(typed) > 0 {
+		if err = write_frame(conn, frame_data, typed); err != nil {
+			return 1, err
+		}
+	}
+	winch := make(chan os.Signal, 1)
+	signal.Notify(winch, unix.SIGWINCH)
+	defer signal.Stop(winch)
+	// a panic in these would leave the terminal in raw mode, see recover_to()
+	go func() {
+		defer recover_to(conn)
+		for range winch {
+			_ = write_frame(conn, frame_resize, term_size(term).encode())
+		}
+	}()
+	go func() {
+		defer recover_to(conn)
+		buf := make([]byte, 64*1024)
+		for {
+			n, err := term.Read(buf)
+			if n > 0 && write_frame(conn, frame_data, buf[:n]) != nil {
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	var buf []byte
+	for {
+		kind, payload, err := read_frame(conn, buf)
+		if err != nil {
+			if p := client_panic.Load(); p != nil {
+				return 1, *p
+			}
+			// the daemon went away
+			return 1, nil
+		}
+		buf = payload[:0]
+		switch kind {
+		case frame_data:
+			if err = term.WriteAll(payload); err != nil {
+				return 1, err
+			}
+		case frame_exit:
+			_ = json.Unmarshal(payload, &rc)
+			return rc, nil
+		case frame_detached:
+			msg = "\r\n[detached: attached elsewhere]\r\n"
+			return 0, nil
+		}
+	}
+}
+
+// The panic in a goroutine of the client, reported by attach()
+var client_panic atomic.Pointer[error]
+
+// Close the connection when a goroutine of the client panics, so that attach()
+// returns, restores the terminal and reports it, rather than the client ending
+// with the terminal in raw mode
+func recover_to(conn net.Conn) {
+	if r := recover(); r != nil {
+		var err error = parallel.Format_stacktrace_on_panic(r, 1)
+		client_panic.Store(&err)
+		_ = conn.Close()
+	}
+}
+
+func list(opts *options) (err error) {
+	conn, err := connect(opts.Domain, false)
+	if err != nil {
+		return fmt.Errorf("No daemon is running for the domain %q", opts.Domain)
+	}
+	defer func() { _ = conn.Close() }()
+	resp, err := request_response(conn, request{Cmd: "list"})
+	if err != nil {
+		return err
+	}
+	for _, s := range resp.Sessions {
+		fmt.Println(s.Name)
+		for _, w := range s.Windows {
+			state := "detached"
+			if w.Client {
+				state = "attached"
+			}
+			id := strconv.Itoa(w.Id)
+			if w.Name != "" {
+				id += " " + w.Name
+			}
+			fmt.Printf("  %s: %s (%dx%d, %s) %s\n", id, strings.Join(w.Argv, " "), w.Size.Columns, w.Size.Lines, state, w.Title)
+		}
+	}
+	return
+}
+
+// A value for a line of a kitty session file, which expands $VARS once
+func session_value(s string) string {
+	return strings.ReplaceAll(s, "$", "$$")
+}
+
+// An argument of a launch line of a kitty session file
+func session_arg(s string) string {
+	if s == "" {
+		return "''"
+	}
+	return session_value(shlex.Quote(s))
+}
+
+// A kitty session file that attaches to all the windows of the session, one per tab
+func session_file(opts *options, name string) (err error) {
+	conn, err := connect(opts.Domain, false)
+	if err != nil {
+		return fmt.Errorf("No daemon is running for the domain %q", opts.Domain)
+	}
+	defer func() { _ = conn.Close() }()
+	resp, err := request_response(conn, request{Cmd: "list"})
+	if err != nil {
+		return err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	for _, s := range resp.Sessions {
+		if s.Name != name {
+			continue
+		}
+		for _, w := range s.Windows {
+			title := strings.Join(strings.Fields(w.Title), " ")
+			fmt.Printf("new_tab %s\n", session_value(title))
+			args := []string{exe, "daemon"}
+			if w.Name != "" {
+				// running the program again if it exited, the session file keeps working
+				args = append(args, "run", "--domain", opts.Domain, "--session", name, "--name", w.Name, "--")
+				args = append(args, w.Argv...)
+			} else {
+				args = append(args, "attach", "--domain", opts.Domain, name, strconv.Itoa(w.Id))
+			}
+			line := "launch --cwd " + session_arg(w.Cwd)
+			for _, a := range args {
+				line += " " + session_arg(a)
+			}
+			fmt.Println(line)
+		}
+		return nil
+	}
+	return fmt.Errorf("No session named %q", name)
+}
+
+// The session and the window, by its number or its name
+func window_args(cmd string, args []string) (req request, err error) {
+	if len(args) != 2 {
+		return req, errors.New("Give the name of the session and the number or name of the window")
+	}
+	req.Cmd, req.Session = cmd, args[0]
+	if req.Window, err = strconv.Atoi(args[1]); err != nil {
+		req.Name, err = args[1], nil
+	}
+	return
+}
+
+func EntryPoint(root *cli.Command) {
+	var opts options
+	parent := root.AddSubCommand(&cli.Command{
+		Name:                 "daemon",
+		ShortDescription:     "Keep programs running in sessions that survive kitty quitting, to attach to them again later",
+		Usage:                "command [options] [args]",
+		SubCommandIsOptional: false,
+	})
+	add_domain := func(sc *cli.Command) {
+		sc.Add(cli.OptionSpec{Name: "--domain", Default: "default", Help: "The domain of the sessions, each has its own daemon"})
+	}
+	get := func(cmd *cli.Command) error {
+		var err error
+		switch cmd.Name {
+		case "run":
+			var o run_options
+			err = cmd.GetOptionValues(&o)
+			opts.Domain, opts.Session, opts.Name = o.Domain, o.Session, o.Name
+		case "serve":
+			var o serve_options
+			err = cmd.GetOptionValues(&o)
+			opts.Domain, opts.Scrollback = o.Domain, o.Scrollback
+		default:
+			var o domain_options
+			err = cmd.GetOptionValues(&o)
+			opts.Domain = o.Domain
+		}
+		if err != nil {
+			return err
+		}
+		return check_name("domain", opts.Domain)
+	}
+	sc := parent.AddSubCommand(&cli.Command{
+		Name:             "run",
+		ShortDescription: "Run a program in a session of the daemon and attach to it",
+		Usage:            "[options] [program and its arguments, the shell by default]",
+		Run: func(cmd *cli.Command, args []string) (int, error) {
+			if err := get(cmd); err != nil {
+				return 1, err
+			}
+			cwd, _ := os.Getwd()
+			return attach(&opts, request{Cmd: "run", Session: opts.Session, Name: opts.Name, Argv: args, Cwd: cwd, Env: os.Environ()})
+		},
+	})
+	add_domain(sc)
+	sc.Add(cli.OptionSpec{Name: "--session", Default: "main", Help: "The name of the session to run the program in"})
+	sc.Add(cli.OptionSpec{Name: "--name", Help: "A name for the window. If the session has a window with the name, attach to it rather than running the program. Then a kitty session file that runs programs in named windows attaches to them again when they are still running."})
+	sc = parent.AddSubCommand(&cli.Command{
+		Name:             "attach",
+		ShortDescription: "Attach to a window of a session of the daemon",
+		Usage:            "[options] session window",
+		Run: func(cmd *cli.Command, args []string) (int, error) {
+			if err := get(cmd); err != nil {
+				return 1, err
+			}
+			req, err := window_args("attach", args)
+			if err != nil {
+				return 1, err
+			}
+			return attach(&opts, req)
+		},
+	})
+	add_domain(sc)
+	sc = parent.AddSubCommand(&cli.Command{
+		Name:             "kill",
+		ShortDescription: "Hang up the program in a window of a session of the daemon",
+		Usage:            "[options] session window",
+		Run: func(cmd *cli.Command, args []string) (int, error) {
+			if err := get(cmd); err != nil {
+				return 1, err
+			}
+			req, err := window_args("kill", args)
+			if err != nil {
+				return 1, err
+			}
+			conn, err := connect(opts.Domain, false)
+			if err != nil {
+				return 1, err
+			}
+			defer func() { _ = conn.Close() }()
+			_, err = request_response(conn, req)
+			return 0, err
+		},
+	})
+	add_domain(sc)
+	sc = parent.AddSubCommand(&cli.Command{
+		Name:             "list",
+		ShortDescription: "List the sessions of the daemon and their windows",
+		Run: func(cmd *cli.Command, args []string) (int, error) {
+			if err := get(cmd); err != nil {
+				return 1, err
+			}
+			return 0, list(&opts)
+		},
+	})
+	add_domain(sc)
+	sc = parent.AddSubCommand(&cli.Command{
+		Name:             "session-file",
+		ShortDescription: "Write a kitty session file that attaches to the windows of a session",
+		Usage:            "[options] session",
+		Run: func(cmd *cli.Command, args []string) (int, error) {
+			if err := get(cmd); err != nil {
+				return 1, err
+			}
+			if len(args) != 1 {
+				return 1, errors.New("Give the name of the session")
+			}
+			return 0, session_file(&opts, args[0])
+		},
+	})
+	add_domain(sc)
+	sc = parent.AddSubCommand(&cli.Command{
+		Name:             "serve",
+		ShortDescription: "Run the daemon of a domain, which the other commands start when it is not running",
+		Run: func(cmd *cli.Command, args []string) (int, error) {
+			if err := get(cmd); err != nil {
+				return 1, err
+			}
+			if err := serve(opts.Domain, uint(max(0, opts.Scrollback)), nil); err != nil {
+				return 1, err
+			}
+			return 0, nil
+		},
+	})
+	add_domain(sc)
+	sc.Add(cli.OptionSpec{Name: "--scrollback", Default: "10000", Type: "int", Help: "The number of lines of scrollback of each window"})
+}

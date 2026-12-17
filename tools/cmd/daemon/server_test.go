@@ -1,0 +1,319 @@
+// License: GPLv3 Copyright: 2026, Kovid Goyal, <kovid at kovidgoyal.net>
+
+package daemon
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// Read data frames until they contain want, returns the frames read, of
+// which only the last 64KB are kept
+func read_until(t *testing.T, conn net.Conn, want string) []byte {
+	t.Helper()
+	var got []byte
+	for {
+		kind, payload, err := read_frame(conn, nil)
+		if err != nil {
+			t.Fatalf("did not get %q, got: %q, error: %s", want, got[max(0, len(got)-512):], err)
+		}
+		if kind == frame_data {
+			start := max(0, len(got)-len(want))
+			got = append(got, payload...)
+			if bytes.Contains(got[start:], []byte(want)) {
+				return got
+			}
+			if len(got) > 128*1024 {
+				got = append(got[:0], got[len(got)-64*1024:]...)
+			}
+		}
+	}
+}
+
+func start_daemon(t *testing.T) (dial func() net.Conn) {
+	t.Helper()
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("ptys are not supported")
+	}
+	// not t.TempDir(), its path can be too long for a socket
+	dir, err := os.MkdirTemp("", "kd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	started, served := make(chan error, 1), make(chan error, 1)
+	go func() { served <- serve("test", 100, started) }()
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+	dial = func() net.Conn {
+		conn, err := connect("test", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+		return conn
+	}
+	t.Cleanup(func() {
+		// the programs that are still running
+		if conn, err := connect("test", false); err == nil {
+			_, _ = request_response(conn, request{Cmd: "kill", Session: "s", Name: "w"})
+			_ = conn.Close()
+		}
+		select {
+		case err := <-served:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Error("the daemon did not end")
+		}
+	})
+	return
+}
+
+func run_in_window(t *testing.T, conn net.Conn, script string) response {
+	t.Helper()
+	resp, err := request_response(conn, request{Cmd: "run", Session: "s", Name: "w",
+		Size: win_size{Columns: 20, Lines: 5}, Argv: []string{"/bin/sh", "-c", script}})
+	if err != nil || resp.Window == 0 {
+		t.Fatalf("run: %+v %v", resp, err)
+	}
+	return resp
+}
+
+func attach_to(t *testing.T, conn net.Conn) {
+	t.Helper()
+	if resp, err := request_response(conn, request{Cmd: "attach", Session: "s", Name: "w",
+		Size: win_size{Columns: 20, Lines: 5}}); err != nil || resp.Error != "" {
+		t.Fatalf("attach: %+v %v", resp, err)
+	}
+}
+
+func TestDaemon(t *testing.T) {
+	dial := start_daemon(t)
+	size := win_size{Columns: 20, Lines: 5, Width: 200, Height: 100}
+	run := request{Cmd: "run", Session: "s", Name: "w", Size: size,
+		Argv: []string{"/bin/sh", "-c", `printf '\033[31mhello\033[m\n'; read x; printf 'got:%s\n' "$x"; exec sleep 60`}}
+	conn := dial()
+	resp, err := request_response(conn, run)
+	if err != nil || resp.Window == 0 {
+		t.Fatalf("run: %+v %v", resp, err)
+	}
+	read_until(t, conn, "hello")
+	_ = conn.Close()
+
+	// running in the named window again attaches to it, with the state of its screen
+	conn = dial()
+	resp2, err := request_response(conn, run)
+	if err != nil || resp2.Window != resp.Window {
+		t.Fatalf("run again: %+v %v, first window: %d", resp2, err, resp.Window)
+	}
+	state := read_until(t, conn, "hello")
+	if !bytes.Contains(state, []byte("\x1b[31mhello")) {
+		t.Fatalf("the state lost the color: %q", state)
+	}
+	// input goes to the program
+	if err = write_frame(conn, frame_data, []byte("typed\r")); err != nil {
+		t.Fatal(err)
+	}
+	read_until(t, conn, "got:typed")
+
+	lconn := dial()
+	list, err := request_response(lconn, request{Cmd: "list"})
+	_ = lconn.Close()
+	if err != nil || len(list.Sessions) != 1 || len(list.Sessions[0].Windows) != 1 {
+		t.Fatalf("list: %+v %v", list, err)
+	}
+	if w := list.Sessions[0].Windows[0]; w.Name != "w" || !w.Client || w.Size != size {
+		t.Fatalf("listed window: %+v", w)
+	}
+
+	// the program is hung up when killed and the attached client gets its exit
+	kconn := dial()
+	if _, err = request_response(kconn, request{Cmd: "kill", Session: "s", Name: "w"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = kconn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	for {
+		kind, _, err := read_frame(conn, nil)
+		if err != nil {
+			t.Fatalf("no exit frame: %s", err)
+		}
+		if kind == frame_exit {
+			break
+		}
+	}
+	// the cleanup of start_daemon() checks that it ends
+}
+
+// A client that stops reading is disconnected when another client attaches,
+// it holds up the program until then, as a terminal would
+func TestDaemonSlowClient(t *testing.T) {
+	dial := start_daemon(t)
+	slow := dial()
+	run_in_window(t, slow, `read x; yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxx | head -c 20000000; echo DONE; exec sleep 60`)
+	// the slow client starts the output and reads none of it
+	if err := write_frame(slow, frame_data, []byte("\r")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Second)
+	conn := dial()
+	attach_to(t, conn)
+	read_until(t, conn, "DONE")
+	// it must not be closed by the garbage collector before
+	runtime.KeepAlive(slow)
+}
+
+// Queries the screen answers while no client is attached do not hold up the
+// window when the program does not read the replies. Only on Linux does
+// writing to a pty block when the program does not read, macOS drops the bytes.
+func TestDaemonUnreadReplies(t *testing.T) {
+	dial := start_daemon(t)
+	conn := dial()
+	run_in_window(t, conn, `read x; stty raw -echo; i=0; while [ $i -lt 20000 ]; do printf '\033[6n'; i=$((i+1)); done; echo DONE; exec sleep 60`)
+	if err := write_frame(conn, frame_data, []byte("\r")); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	time.Sleep(time.Second)
+	conn = dial()
+	attach_to(t, conn)
+	read_until(t, conn, "DONE")
+}
+
+// A program that exits at once still gives its output and exit status to
+// the client that ran it, and a program run while the daemon exits, because
+// its last window closed, runs in a new daemon
+func TestDaemonShortLived(t *testing.T) {
+	dir, err := os.MkdirTemp("", "kd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var failures []string
+	for i := range 200 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fail := func(format string, args ...any) {
+				mu.Lock()
+				failures = append(failures, fmt.Sprintf(format, args...))
+				mu.Unlock()
+			}
+			// as connect() would, starting a daemon in this process when none is running
+			var conn net.Conn
+			var resp response
+			for range 200 {
+				c, err := connect("short", false)
+				if err != nil {
+					started := make(chan error, 1)
+					go func() { _ = serve("short", 100, started) }()
+					_ = <-started // another one may have won the race to start
+					continue
+				}
+				_ = c.SetDeadline(time.Now().Add(30 * time.Second))
+				resp, err = request_response(c, request{Cmd: "run", Session: "s", Size: win_size{Columns: 40, Lines: 5},
+					Argv: []string{"/bin/sh", "-c", fmt.Sprintf("echo hello%d; exit %d", i, i%7)}})
+				if err == nil {
+					conn = c
+					break
+				}
+				_ = c.Close()
+				if resp.Error != "" {
+					fail("run %d: %s", i, resp.Error)
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if conn == nil {
+				fail("run %d: could not connect", i)
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			var out []byte
+			for {
+				kind, payload, err := read_frame(conn, nil)
+				if err != nil {
+					fail("run %d: no exit, got: %q, error: %s", i, out, err)
+					return
+				}
+				switch kind {
+				case frame_data:
+					out = append(out, payload...)
+				case frame_exit:
+					var status int
+					_ = json.Unmarshal(payload, &status)
+					if want := fmt.Sprintf("hello%d", i); !bytes.Contains(out, []byte(want)) || status != i%7 {
+						fail("run %d: got %q with status %d", i, out, status)
+					}
+					return
+				}
+			}
+		}()
+		if i%10 == 0 {
+			// let the daemon exit now and then
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	wg.Wait()
+	if len(failures) > 0 {
+		t.Fatalf("%d failures, the first: %s", len(failures), failures[0])
+	}
+}
+
+// DA1 is answered while no client is attached, with the reply of the terminal of the last client
+func TestDaemonDetachedDA1(t *testing.T) {
+	dial := start_daemon(t)
+	conn := dial()
+	if resp, err := request_response(conn, request{Cmd: "run", Session: "s", Name: "w", Size: win_size{Columns: 40, Lines: 5},
+		Terminal: terminal_info{DA1: "?62;52;c"},
+		Argv:     []string{"/bin/sh", "-c", `read x; stty raw -echo; sleep 0.5; printf '\033[c'; r=$(dd bs=1 count=10 2>/dev/null | tr '\033' E); printf 'got:%s:\r\n' "$r"; exec sleep 60`}}); err != nil || resp.Window == 0 {
+		t.Fatalf("run: %+v %v", resp, err)
+	}
+	if err := write_frame(conn, frame_data, []byte("\r")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	_ = conn.Close()
+	time.Sleep(time.Second)
+	conn = dial()
+	attach_to(t, conn)
+	read_until(t, conn, "got:E[?62;52;c:")
+}
+
+// Attaching from a terminal with another cell size rescales the placements of
+// images like a change of font size, one that reports no size in pixels keeps it
+func TestDaemonCellSize(t *testing.T) {
+	dial := start_daemon(t)
+	pixels := strings.Repeat("A", 64) // 4x4 RGB
+	conn := dial()
+	if resp, err := request_response(conn, request{Cmd: "run", Session: "s", Name: "w",
+		Size: win_size{Columns: 20, Lines: 5, Width: 200, Height: 100},
+		Argv: []string{"/bin/sh", "-c", `printf '\033_Ga=T,f=24,s=4,v=4,X=8,Y=15,q=2;` + pixels + `\033\\placed'; exec sleep 60`}}); err != nil || resp.Window == 0 {
+		t.Fatalf("run: %+v %v", resp, err)
+	}
+	read_until(t, conn, "placed")
+	_ = conn.Close()
+	for _, size := range []win_size{{Columns: 20, Lines: 5, Width: 100, Height: 50}, {Columns: 20, Lines: 5}} {
+		conn = dial()
+		if resp, err := request_response(conn, request{Cmd: "attach", Session: "s", Name: "w", Size: size}); err != nil || resp.Error != "" {
+			t.Fatalf("attach: %+v %v", resp, err)
+		}
+		read_until(t, conn, "X=4,Y=9,c=0,r=0,")
+		_ = conn.Close()
+	}
+}

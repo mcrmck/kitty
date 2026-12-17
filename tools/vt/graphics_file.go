@@ -32,6 +32,8 @@ type ImageFilePolicy struct {
 	// Remove a temporary file after its image was loaded, only files with tty-graphics-protocol in their name are
 	// passed. If it is nil the file is removed if it is in a directory for temporary files. Matches safe_delete_temp_file()
 	DeleteTempFile func(path string)
+	// Unlink a shared memory object after its image was loaded. If it is nil it is unlinked.
+	UnlinkSharedMemory func(name string)
 	// Called with the reasons for failing to read files, where the program is told only a generic error, to not reveal
 	// anything about the file system, and with the errors in commands that are not reported to the program at all, so
 	// this is where the user can find out why commands failed.
@@ -257,6 +259,8 @@ func (self *graphics_manager) load_image_data_from_file_payload(g *GraphicsComma
 	if was_opened {
 		if transmission_type == 't' && strings.Contains(fname, "tty-graphics-protocol") {
 			self.policy.delete_temp_file(fname)
+		} else if transmission_type == 's' && self.policy != nil && self.policy.UnlinkSharedMemory != nil {
+			self.policy.UnlinkSharedMemory(fname)
 		} else if transmission_type == 's' {
 			if err := shm.ShmUnlink(fname); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				self.policy.log_error("Failed to unlink the shared memory object: %s with error: %s", fname, err)
