@@ -34,6 +34,7 @@ import (
 	"github.com/kovidgoyal/kitty/tools/cmd/at"
 	"github.com/kovidgoyal/kitty/tools/cmd/atexit"
 	"github.com/kovidgoyal/kitty/tools/cmd/benchmark"
+	"github.com/kovidgoyal/kitty/tools/cmd/daemon"
 	"github.com/kovidgoyal/kitty/tools/cmd/edit_in_kitty"
 	"github.com/kovidgoyal/kitty/tools/cmd/mouse_demo"
 	"github.com/kovidgoyal/kitty/tools/cmd/pytest"
@@ -84,6 +85,8 @@ func KittyToolEntryPoints(root *cli.Command) {
 	pager.EntryPoint(root)
 	// show_key
 	show_key.EntryPoint(root)
+	// daemon
+	daemon.EntryPoint(root)
 	// desktop_ui
 	desktop_ui.EntryPoint(root)
 	// mouse_demo
