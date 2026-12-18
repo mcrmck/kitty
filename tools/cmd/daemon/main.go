@@ -242,6 +242,10 @@ func list(opts *options) (err error) {
 			if w.Client {
 				state = "attached"
 			}
+			if w.Exited != nil {
+				fmt.Printf("  %s: %s (exited with %d)\n", w.Uid, strings.Join(w.Argv, " "), *w.Exited)
+				continue
+			}
 			id := strconv.Itoa(w.Id)
 			if w.Name != "" {
 				id += " " + w.Name
@@ -285,6 +289,9 @@ func session_file(opts *options, name string) (err error) {
 			continue
 		}
 		for _, w := range s.Windows {
+			if w.Exited != nil {
+				continue
+			}
 			title := strings.Join(strings.Fields(w.Title), " ")
 			fmt.Printf("new_tab %s\n", session_value(title))
 			args := []string{exe, "daemon"}

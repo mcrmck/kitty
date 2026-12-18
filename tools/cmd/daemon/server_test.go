@@ -453,3 +453,72 @@ func TestDaemonUid(t *testing.T) {
 		t.Fatalf("list: %+v %v", list, err)
 	}
 }
+
+// A window run with a uid that exits while no client is attached keeps its
+// exit status for the next client with the uid, which does not run it again
+func TestDaemonExitedWhileDetached(t *testing.T) {
+	dial := start_daemon(t)
+	run := request{Cmd: "run", Session: "s", Uid: "u-1", Size: win_size{Columns: 20, Lines: 5},
+		Argv: []string{"/bin/sh", "-c", `read x; exit 3`}}
+	conn := dial()
+	if _, err := request_response(conn, run); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	// keeps the daemon running after the window exits
+	other := dial()
+	run_in_window(t, other, `exec sleep 60`)
+	_ = other.Close()
+	conn = dial()
+	if _, err := request_response(conn, request{Cmd: "attach", Uid: "u-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := write_frame(conn, frame_data, []byte("\r")); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		lconn := dial()
+		list, err := request_response(lconn, request{Cmd: "list"})
+		_ = lconn.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, s := range list.Sessions {
+			for _, w := range s.Windows {
+				if w.Uid == "u-1" && w.Exited != nil && *w.Exited == 3 {
+					found = true
+				}
+			}
+		}
+		if found {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the exited window is not listed: %+v", list)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	conn = dial()
+	if _, err := request_response(conn, run); err != nil {
+		t.Fatal(err)
+	}
+	kind, payload, err := read_frame(conn, nil)
+	if err != nil || kind != frame_exit || string(payload) != "3" {
+		t.Fatalf("running again: %c %q %v", kind, payload, err)
+	}
+	_ = conn.Close()
+	// the status is given once, then the uid runs the program again
+	conn = dial()
+	if resp, err := request_response(conn, run); err != nil || resp.Window == 0 {
+		t.Fatalf("running after the status was taken: %+v %v", resp, err)
+	}
+	_ = conn.Close()
+	kconn := dial()
+	if _, err := request_response(kconn, request{Cmd: "kill", Uid: "u-1"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = kconn.Close()
+}
