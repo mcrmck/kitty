@@ -205,6 +205,8 @@ func attach(opts *options, req request) (rc int, err error) {
 			}
 		case frame_exit:
 			_ = json.Unmarshal(payload, &rc)
+			// the daemon keeps the exit status until the client has it
+			_ = write_frame(conn, frame_exit, nil)
 			return rc, nil
 		case frame_detached:
 			msg = "\r\n[detached: attached elsewhere]\r\n"

@@ -511,6 +511,18 @@ func TestDaemonExitedWhileDetached(t *testing.T) {
 	if err != nil || kind != frame_exit || string(payload) != "3" {
 		t.Fatalf("running again: %c %q %v", kind, payload, err)
 	}
+	// without the acknowledgement of the client it is kept
+	_ = conn.Close()
+	conn = dial()
+	if _, err := request_response(conn, run); err != nil {
+		t.Fatal(err)
+	}
+	if kind, payload, err = read_frame(conn, nil); err != nil || kind != frame_exit || string(payload) != "3" {
+		t.Fatalf("running again without acknowledging: %c %q %v", kind, payload, err)
+	}
+	if err = write_frame(conn, frame_exit, nil); err != nil {
+		t.Fatal(err)
+	}
 	_ = conn.Close()
 	// the status is given once, then the uid runs the program again
 	conn = dial()
@@ -545,5 +557,95 @@ func TestResetTerminalKeepsCursor(t *testing.T) {
 		if screen.Cursor.X != want_x || screen.Cursor.Y != want_y {
 			t.Fatalf("%q: the cursor moved to %d,%d", before, screen.Cursor.X, screen.Cursor.Y)
 		}
+	}
+}
+
+// The exit status given to an attached client is kept until it acknowledges
+// it, the connection can be lost before, and not longer than keep_exited_for
+func TestDaemonExitAcknowledged(t *testing.T) {
+	dial := start_daemon(t)
+	keep := dial()
+	run_in_window(t, keep, `exec sleep 60`)
+	_ = keep.Close()
+	run := request{Cmd: "run", Session: "s", Uid: "u-1", Size: win_size{Columns: 20, Lines: 5},
+		Argv: []string{"/bin/sh", "-c", `read x; exit 4`}}
+	conn := dial()
+	if _, err := request_response(conn, run); err != nil {
+		t.Fatal(err)
+	}
+	if err := write_frame(conn, frame_data, []byte("\r")); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		kind, _, err := read_frame(conn, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kind == frame_exit {
+			break
+		}
+	}
+	// lost before acknowledging
+	_ = conn.Close()
+	conn = dial()
+	if _, err := request_response(conn, request{Cmd: "attach", Uid: "u-1"}); err != nil {
+		t.Fatalf("attaching after the exit was not acknowledged: %v", err)
+	}
+	if kind, payload, err := read_frame(conn, nil); err != nil || kind != frame_exit || string(payload) != "4" {
+		t.Fatalf("%c %q %v", kind, payload, err)
+	}
+	_ = write_frame(conn, frame_exit, nil)
+	_ = conn.Close()
+
+	// acknowledged by the attached client, it is not kept
+	run.Uid = "u-3"
+	conn = dial()
+	if _, err := request_response(conn, run); err != nil {
+		t.Fatal(err)
+	}
+	if err := write_frame(conn, frame_data, []byte("\r")); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		kind, _, err := read_frame(conn, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kind == frame_exit {
+			break
+		}
+	}
+	if err := write_frame(conn, frame_exit, nil); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c := dial()
+		_, err := request_response(c, request{Cmd: "attach", Uid: "u-3"})
+		_ = c.Close()
+		if err != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the acknowledged exit status was kept")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = conn.Close()
+
+	// an exit status nobody comes back for expires
+	before := keep_exited_for
+	keep_exited_for = 50 * time.Millisecond
+	t.Cleanup(func() { keep_exited_for = before })
+	run.Uid, run.Argv = "u-2", []string{"/bin/sh", "-c", "exit 2"}
+	conn = dial()
+	if _, err := request_response(conn, run); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	time.Sleep(time.Second)
+	conn = dial()
+	if _, err := request_response(conn, request{Cmd: "attach", Uid: "u-2"}); err == nil {
+		t.Fatal("the exit status did not expire")
 	}
 }

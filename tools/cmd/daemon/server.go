@@ -111,7 +111,13 @@ type client struct {
 	attached atomic.Bool
 	// Whether the loop of the window is waiting for the client to read
 	blocking atomic.Bool
+	// Whether the connection is left open after the last frame, for the
+	// client to acknowledge the exit of the program, see read_client()
+	wait_for_ack atomic.Bool
 }
+
+// How long a client has to acknowledge the exit of the program
+const ack_timeout = 10 * time.Second
 
 // The most frames waiting to be sent to a client, the program then waits for
 // the client, as for a terminal
@@ -152,7 +158,11 @@ func (c *client) start_frames() {
 				}
 			}
 		}
-		_ = c.conn.Close()
+		if c.wait_for_ack.Load() {
+			_ = c.conn.SetReadDeadline(time.Now().Add(ack_timeout))
+		} else {
+			_ = c.conn.Close()
+		}
 	}()
 }
 
@@ -470,15 +480,23 @@ func (w *window) set_cell_size() {
 	}
 }
 
+// Write the input for the program to the pty until the loop of the window
+// ends. The input channel is never closed, its senders select on done.
 func (w *window) write_input() {
-	for b := range w.input {
+	for {
+		var b []byte
+		select {
+		case b = <-w.input:
+		case <-w.done:
+			return
+		}
 		for len(b) > 0 {
 			n, err := w.master.Write(b)
 			if err != nil {
 				if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) {
 					continue
 				}
-				// the program exited, drain the channel until it is closed
+				// the program exited, drop the input until done is closed
 				b = nil
 				break
 			}
@@ -637,24 +655,42 @@ func (d *daemon) run_window(w *window) {
 			d.safely("in the loop of a window", f)
 		}
 	}
-	reported := false
+	if w.uid_given && !w.killed.Load() {
+		// before the client is told, which acknowledges it, see read_client(),
+		// as the connection can be lost before it gets it
+		d.keep_exited(w, status)
+	}
 	if c := w.client; c != nil {
 		b, _ := json.Marshal(status)
+		c.wait_for_ack.Store(w.uid_given && !w.killed.Load())
 		w.detach(c, !c.queue(frame_exit, b))
-		reported = true
 	}
 	close(w.done)
-	close(w.input)
 	_ = w.master.Close()
-	d.remove_window(w, status, reported)
+	d.remove_window(w)
 }
 
-func (d *daemon) remove_window(w *window, status int, reported bool) {
+// How long the exit status of a window is kept for a client that never comes back
+var keep_exited_for = 7 * 24 * time.Hour
+
+func (d *daemon) keep_exited(w *window, status int) {
+	e := &exited_window{session: w.session.name, name: w.name, argv: w.argv, status: status}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if w.uid_given && !reported && !w.killed.Load() {
-		d.exited[w.uid] = &exited_window{session: w.session.name, name: w.name, argv: w.argv, status: status}
-	}
+	d.exited[w.uid] = e
+	time.AfterFunc(keep_exited_for, func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.exited[w.uid] == e {
+			delete(d.exited, w.uid)
+			d.check_empty()
+		}
+	})
+}
+
+func (d *daemon) remove_window(w *window) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	s := w.session
 	s.windows = slices.DeleteFunc(s.windows, func(x *window) bool { return x == w })
 	if len(s.windows) == 0 {
@@ -710,6 +746,16 @@ func window_desc(req *request) string {
 		return fmt.Sprintf("No window named %q in the session %q", req.Name, req.Session)
 	}
 	return fmt.Sprintf("No window %d in the session %q", req.Window, req.Session)
+}
+
+// The exit status of the window that exited with the uid while no client was attached
+func (d *daemon) exited_status(uid string) (status int, found bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if e := d.exited[uid]; e != nil {
+		return e.status, true
+	}
+	return 0, false
 }
 
 // Take the exit status of the window that exited with the uid while no client was attached
@@ -805,11 +851,18 @@ func (d *daemon) handle(conn net.Conn) {
 		}
 	}
 	if req.Uid != "" && (req.Cmd == "run" || req.Cmd == "attach" || req.Cmd == "kill") {
-		if status, found := d.take_exited(req.Uid); found {
+		if status, found := d.exited_status(req.Uid); found {
 			reply(response{Uid: req.Uid})
 			if req.Cmd != "kill" {
-				_ = c.send(frame_exit, must_json(status))
+				// kept until the client acknowledges it
+				if c.send(frame_exit, must_json(status)) != nil {
+					return
+				}
+				if kind, _, err := read_frame(conn, nil); err != nil || kind != frame_exit {
+					return
+				}
 			}
+			_, _ = d.take_exited(req.Uid)
 			return
 		}
 	}
@@ -890,9 +943,14 @@ func must_json(v any) []byte {
 	return b
 }
 
-// The input and size of the terminal of an attached client
+// The input and size of the terminal of an attached client, and its
+// acknowledgement of the exit of the program
 func (d *daemon) read_client(c *client, w *window) {
-	defer w.run_in_loop(func() { w.detach(c, true) })
+	defer func() {
+		w.run_in_loop(func() { w.detach(c, true) })
+		// the window may be gone, after leaving it open for the acknowledgement
+		_ = c.conn.Close()
+	}()
 	var buf []byte
 	for {
 		kind, payload, err := read_frame(c.conn, buf)
@@ -910,8 +968,14 @@ func (d *daemon) read_client(c *client, w *window) {
 			select {
 			case w.input <- bytes.Clone(payload):
 			case <-w.done:
-				return
+				// the program exited, keep reading for the acknowledgement
+				// of the client, or until the connection is closed
 			}
+		case frame_exit:
+			if w.uid_given {
+				_, _ = d.take_exited(w.uid)
+			}
+			return
 		case frame_resize:
 			size, err := decode_win_size(payload)
 			if err != nil {

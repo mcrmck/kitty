@@ -29,7 +29,8 @@ const (
 	frame_request = 'c'
 	frame_data    = 'd'
 	frame_resize  = 'r'
-	// The program exited, the payload is its exit status as JSON
+	// The program exited, the payload is its exit status as JSON. The client
+	// sends it back, empty, once it has it.
 	frame_exit = 'x'
 	// Another client attached to the window
 	frame_detached = 'D'
