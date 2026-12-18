@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -52,9 +53,9 @@ type daemon struct {
 	handling             int
 	had_windows, exiting bool
 	// Guarded by mu: the windows run with a uid given by the client that
-	// exited while no client was attached, by uid. They are kept until a
-	// client attaches to them or kills them, to get their exit status rather
-	// than running the program again, see request.Uid
+	// exited, by uid, so that a client that reconnects gets their exit status
+	// rather than running the program again, see request.Uid. Kept until they
+	// expire, or are killed.
 	exited map[string]*exited_window
 }
 
@@ -62,7 +63,17 @@ type exited_window struct {
 	session, name string
 	argv          []string
 	status        int
+	expires       time.Time
 }
+
+// How long the exit status of a window is kept for a client that never comes
+// back, and after a client acknowledged it: the acknowledgement comes from the
+// client on the host, the connection to the terminal can be lost before it
+// gets there, as with ssh
+var keep_exited_for, keep_acknowledged_for = 7 * 24 * time.Hour, 10 * time.Minute
+
+// How often expired exit statuses are dropped
+var expire_every = time.Minute
 
 // Close empty if the daemon is done, called with mu held
 func (d *daemon) check_empty() {
@@ -670,22 +681,28 @@ func (d *daemon) run_window(w *window) {
 	d.remove_window(w)
 }
 
-// How long the exit status of a window is kept for a client that never comes back
-var keep_exited_for = 7 * 24 * time.Hour
-
 func (d *daemon) keep_exited(w *window, status int) {
-	e := &exited_window{session: w.session.name, name: w.name, argv: w.argv, status: status}
+	e := &exited_window{session: w.session.name, name: w.name, argv: w.argv, status: status, expires: time.Now().Add(keep_exited_for)}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.exited[w.uid] = e
-	time.AfterFunc(keep_exited_for, func() {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		if d.exited[w.uid] == e {
-			delete(d.exited, w.uid)
+}
+
+// Drop the exit statuses that expired, until the daemon exits
+func (d *daemon) expire_exited(every time.Duration) {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-d.empty:
+			return
+		case now := <-ticker.C:
+			d.mu.Lock()
+			maps.DeleteFunc(d.exited, func(_ string, e *exited_window) bool { return now.After(e.expires) })
 			d.check_empty()
+			d.mu.Unlock()
 		}
-	})
+	}
 }
 
 func (d *daemon) remove_window(w *window) {
@@ -758,16 +775,23 @@ func (d *daemon) exited_status(uid string) (status int, found bool) {
 	return 0, false
 }
 
-// Take the exit status of the window that exited with the uid while no client was attached
-func (d *daemon) take_exited(uid string) (status int, found bool) {
+// The client acknowledged the exit status of the window with the uid
+func (d *daemon) acknowledge_exited(uid string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if e := d.exited[uid]; e != nil {
-		delete(d.exited, uid)
-		d.check_empty()
-		return e.status, true
+		if t := time.Now().Add(keep_acknowledged_for); t.Before(e.expires) {
+			e.expires = t
+		}
 	}
-	return 0, false
+}
+
+// Drop the exit status of the window with the uid, when killed
+func (d *daemon) forget_exited(uid string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.exited, uid)
+	d.check_empty()
 }
 
 func (d *daemon) list() (ans []session_info) {
@@ -854,10 +878,10 @@ func (d *daemon) handle(conn net.Conn) {
 		if status, found := d.exited_status(req.Uid); found {
 			reply(response{Uid: req.Uid})
 			if req.Cmd != "kill" {
-				// kept until the client acknowledges it
 				if c.send(frame_exit, must_json(status)) != nil {
 					return
 				}
+				_ = conn.SetReadDeadline(time.Now().Add(ack_timeout))
 				// after the input typed before the client got it, if any
 				for {
 					kind, _, err := read_frame(conn, nil)
@@ -869,7 +893,11 @@ func (d *daemon) handle(conn net.Conn) {
 					}
 				}
 			}
-			_, _ = d.take_exited(req.Uid)
+			if req.Cmd == "kill" {
+				d.forget_exited(req.Uid)
+			} else {
+				d.acknowledge_exited(req.Uid)
+			}
 			return
 		}
 	}
@@ -990,7 +1018,7 @@ func (d *daemon) read_client(c *client, w *window) {
 			}
 		case frame_exit:
 			if w.uid_given {
-				_, _ = d.take_exited(w.uid)
+				d.acknowledge_exited(w.uid)
 			}
 			return
 		case frame_resize:
@@ -1088,6 +1116,7 @@ func serve(domain, listen_on string, scrollback uint, started chan<- error) (err
 		<-d.empty
 		_ = l.Close()
 	}()
+	go d.expire_exited(expire_every)
 	for {
 		conn, err := l.Accept()
 		if err != nil {

@@ -41,6 +41,14 @@ func read_until(t *testing.T, conn net.Conn, want string) []byte {
 	}
 }
 
+// Expire exit statuses quickly, call before start_daemon() so that they are
+// restored after the daemon ended
+func expire_quickly(t *testing.T, acknowledged time.Duration) {
+	before := []time.Duration{keep_exited_for, keep_acknowledged_for, expire_every}
+	keep_acknowledged_for, expire_every = acknowledged, 20*time.Millisecond
+	t.Cleanup(func() { keep_exited_for, keep_acknowledged_for, expire_every = before[0], before[1], before[2] })
+}
+
 func start_daemon(t *testing.T) (dial func() net.Conn) {
 	t.Helper()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
@@ -459,6 +467,7 @@ func TestDaemonUid(t *testing.T) {
 // A window run with a uid that exits while no client is attached keeps its
 // exit status for the next client with the uid, which does not run it again
 func TestDaemonExitedWhileDetached(t *testing.T) {
+	expire_quickly(t, 300*time.Millisecond)
 	dial := start_daemon(t)
 	run := request{Cmd: "run", Session: "s", Uid: "u-1", Size: win_size{Columns: 20, Lines: 5},
 		Argv: []string{"/bin/sh", "-c", `read x; exit 3`}}
@@ -528,7 +537,15 @@ func TestDaemonExitedWhileDetached(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = conn.Close()
-	// the status is given once, then the uid runs the program again
+	// still given for a while after it was acknowledged, the client on the
+	// host may not get it to the terminal
+	conn = dial()
+	if resp, err := request_response(conn, request{Cmd: "status", Uid: "u-1"}); err != nil || resp.Exited == nil || *resp.Exited != 3 {
+		t.Fatalf("status after acknowledging: %+v %v", resp, err)
+	}
+	_ = conn.Close()
+	time.Sleep(time.Second)
+	// then the uid runs the program again
 	conn = dial()
 	if resp, err := request_response(conn, run); err != nil || resp.Window == 0 {
 		t.Fatalf("running after the status was taken: %+v %v", resp, err)
@@ -567,6 +584,7 @@ func TestResetTerminalKeepsCursor(t *testing.T) {
 // The exit status given to an attached client is kept until it acknowledges
 // it, the connection can be lost before, and not longer than keep_exited_for
 func TestDaemonExitAcknowledged(t *testing.T) {
+	expire_quickly(t, 300*time.Millisecond)
 	dial := start_daemon(t)
 	keep := dial()
 	run_in_window(t, keep, `exec sleep 60`)
@@ -601,7 +619,7 @@ func TestDaemonExitAcknowledged(t *testing.T) {
 	_ = write_frame(conn, frame_exit, nil)
 	_ = conn.Close()
 
-	// acknowledged by the attached client, it is not kept
+	// acknowledged by the attached client, it is kept only for a while
 	run.Uid = "u-3"
 	conn = dial()
 	if _, err := request_response(conn, run); err != nil {
@@ -638,9 +656,7 @@ func TestDaemonExitAcknowledged(t *testing.T) {
 	_ = conn.Close()
 
 	// an exit status nobody comes back for expires
-	before := keep_exited_for
 	keep_exited_for = 50 * time.Millisecond
-	t.Cleanup(func() { keep_exited_for = before })
 	run.Uid, run.Argv = "u-2", []string{"/bin/sh", "-c", "exit 2"}
 	conn = dial()
 	if _, err := request_response(conn, run); err != nil {
