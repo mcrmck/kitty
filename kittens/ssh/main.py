@@ -284,6 +284,19 @@ active shared connections.
 )
 
 opt(
+    'persist',
+    'no',
+    option_type='to_bool',
+    long_text="""
+Run the program on the remote host in a window of :code:`kitten daemon run`, so
+that it keeps running when the connection is lost or kitty quits. When the
+connection is lost, reconnect and attach to the window again, with its screen as
+it is then. Needs a :program:`kitten` with the daemon on the remote host, see
+:opt:`remote_kitty`.
+""",
+)
+
+opt(
     'askpass',
     'unless-set',
     choices=('unless-set', 'ssh', 'native'),

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -748,6 +749,18 @@ func run_ssh(ssh_args, server_args, found_extra_args []string, ssh_config_channe
 		}
 		return 1, unix.Exec(utils.FindExe(delegate_cmd[0]), utils.Concat(delegate_cmd, ssh_args, server_args), os.Environ())
 	}
+	persist_uid := ""
+	if host_opts.Persist {
+		persist_uid = rand.Text()
+		if len(cd.remote_args) > 0 {
+			// the daemon needs a terminal
+			cmd = slices.Insert(cmd, insertion_point, "-t")
+		}
+		// so that a lost connection is noticed, after the options of the user as the first wins
+		cmd = slices.Insert(cmd, insertion_point, "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3")
+		insertion_point += 4
+		cd.remote_args = persist_args(persist_uid, cd.remote_args)
+	}
 	master_is_alive, master_checked := false, false
 	var control_master_args []string
 	if host_opts.Share_connections {
@@ -1004,6 +1017,37 @@ func run_ssh(ssh_args, server_args, found_extra_args []string, ssh_config_channe
 			}
 		}
 	} else {
+		err = c.Wait()
+	}
+	started := time.Now()
+	for attempt := 0; persist_uid != "" && connection_lost(err); attempt++ {
+		if time.Since(started) > time.Minute {
+			attempt = 0
+		}
+		drain_potential_tty_garbage(term)
+		if err = term.Tcsetattr(tty.TCSANOW, &pre_launch_termios); err != nil {
+			return 1, fmt.Errorf("Failed to restore terminal attributes with error: %w", err)
+		}
+		if data_shm != nil {
+			data_shm.Close()
+			_ = data_shm.Unlink()
+			data_shm = nil
+		}
+		if host_opts.Share_connections {
+			master_checked = false
+			if master_is_functional() {
+				stop_master()
+			}
+		}
+		cd.request_data = need_to_request_data_without_master
+		delay := reconnect_delay(attempt)
+		fmt.Fprintf(os.Stderr, "\r\nThe connection was lost, reconnecting in %s...\r\n", delay)
+		time.Sleep(delay)
+		cd.remote_args = reattach_args(persist_uid)
+		if c, err = launch(); err != nil {
+			return 1, err
+		}
+		started = time.Now()
 		err = c.Wait()
 	}
 	drain_potential_tty_garbage(term)
