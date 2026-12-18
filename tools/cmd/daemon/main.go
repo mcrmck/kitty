@@ -47,6 +47,11 @@ type attach_options struct {
 	Domain, To, Uid string
 	TakeOver        bool
 }
+
+type kill_options struct {
+	Domain, To, Uid string
+}
+
 type serve_options struct {
 	Domain, ListenOn string
 	Scrollback       int
@@ -86,11 +91,28 @@ func connect(domain, to string, start bool) (net.Conn, error) {
 	return nil, fmt.Errorf("The daemon did not start: %w", err)
 }
 
+// Connect to the daemon, which must be running
+func connect_to_running(domain, to string) (net.Conn, error) {
+	conn, err := connect(domain, to, false)
+	if err != nil && (errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)) {
+		if to != "" {
+			return nil, fmt.Errorf("No daemon is running at %s", to)
+		}
+		return nil, fmt.Errorf("No daemon is running for the domain %q, its windows are gone if it was running, as when the computer restarted", domain)
+	}
+	return conn, err
+}
+
 // Connect and send the request, connecting again if the daemon closed the
 // connection without a response, which it does when it is exiting
 func connect_and_request(domain, to string, start bool, req request) (conn net.Conn, resp response, err error) {
 	for i := 0; ; i++ {
-		if conn, err = connect(domain, to, start); err != nil {
+		if start {
+			conn, err = connect(domain, to, true)
+		} else {
+			conn, err = connect_to_running(domain, to)
+		}
+		if err != nil {
 			return
 		}
 		resp, err = request_response(conn, req)
@@ -230,9 +252,9 @@ func recover_to(conn net.Conn) {
 }
 
 func list(opts *options) (err error) {
-	conn, err := connect(opts.Domain, opts.To, false)
+	conn, err := connect_to_running(opts.Domain, opts.To)
 	if err != nil {
-		return fmt.Errorf("No daemon is running for the domain %q", opts.Domain)
+		return err
 	}
 	defer func() { _ = conn.Close() }()
 	resp, err := request_response(conn, request{Cmd: "list"})
@@ -275,9 +297,9 @@ func session_arg(s string) string {
 
 // A kitty session file that attaches to all the windows of the session, one per tab
 func session_file(opts *options, name string) (err error) {
-	conn, err := connect(opts.Domain, opts.To, false)
+	conn, err := connect_to_running(opts.Domain, opts.To)
 	if err != nil {
-		return fmt.Errorf("No daemon is running for the domain %q", opts.Domain)
+		return err
 	}
 	defer func() { _ = conn.Close() }()
 	resp, err := request_response(conn, request{Cmd: "list"})
@@ -363,6 +385,10 @@ func EntryPoint(root *cli.Command) {
 			var o attach_options
 			err = cmd.GetOptionValues(&o)
 			opts.Domain, opts.To, opts.Uid, opts.TakeOver = o.Domain, o.To, o.Uid, o.TakeOver
+		case "kill":
+			var o kill_options
+			err = cmd.GetOptionValues(&o)
+			opts.Domain, opts.To, opts.Uid = o.Domain, o.To, o.Uid
 		case "serve":
 			var o serve_options
 			err = cmd.GetOptionValues(&o)
@@ -428,9 +454,9 @@ func EntryPoint(root *cli.Command) {
 			if len(args) != 1 {
 				return 1, errors.New("Give the uid of the window")
 			}
-			conn, err := connect(opts.Domain, opts.To, false)
+			conn, err := connect_to_running(opts.Domain, opts.To)
 			if err != nil {
-				return 1, fmt.Errorf("No daemon is running for the domain %q", opts.Domain)
+				return 1, err
 			}
 			defer func() { _ = conn.Close() }()
 			resp, err := request_response(conn, request{Cmd: "status", Uid: args[0]})
@@ -449,16 +475,21 @@ func EntryPoint(root *cli.Command) {
 	sc = parent.AddSubCommand(&cli.Command{
 		Name:             "kill",
 		ShortDescription: "Hang up the program in a window of a session of the daemon",
-		Usage:            "[options] session window",
+		Usage:            "[options] [session window]",
 		Run: func(cmd *cli.Command, args []string) (int, error) {
 			if err := get(cmd); err != nil {
 				return 1, err
 			}
-			req, err := window_args("kill", args)
-			if err != nil {
-				return 1, err
+			req := request{Cmd: "kill", Uid: opts.Uid}
+			if opts.Uid == "" {
+				var err error
+				if req, err = window_args("kill", args); err != nil {
+					return 1, err
+				}
+			} else if len(args) > 0 {
+				return 1, errors.New("Give either --uid or the session and window, not both")
 			}
-			conn, err := connect(opts.Domain, opts.To, false)
+			conn, err := connect_to_running(opts.Domain, opts.To)
 			if err != nil {
 				return 1, err
 			}
@@ -468,6 +499,7 @@ func EntryPoint(root *cli.Command) {
 		},
 	})
 	add_domain(sc)
+	sc.Add(cli.OptionSpec{Name: "--uid", Help: "Hang up the program in the window with this uid, in any session, rather than in the session and window given as arguments, or forget its exit status if it exited"})
 	sc = parent.AddSubCommand(&cli.Command{
 		Name:             "list",
 		ShortDescription: "List the sessions of the daemon and their windows",
