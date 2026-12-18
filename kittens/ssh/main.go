@@ -958,6 +958,7 @@ func run_ssh(ssh_args, server_args, found_extra_args []string, ssh_config_channe
 		}
 		return c, nil
 	}
+	launched := time.Now()
 	c, err := launch()
 	if err != nil {
 		return 1, err
@@ -1019,11 +1020,11 @@ func run_ssh(ssh_args, server_args, found_extra_args []string, ssh_config_channe
 	} else {
 		err = c.Wait()
 	}
-	started := time.Now()
-	for attempt := 0; persist_uid != "" && connection_lost(err); attempt++ {
-		if time.Since(started) > time.Minute {
-			attempt = 0
-		}
+	// ssh exits with 255 when it fails, also when it fails to connect or
+	// authenticate, which trying again does not fix, so only a session that
+	// ran for a while, and so was connected, counts as a lost connection
+	connected := time.Since(launched) > persist_connected_after
+	for attempt := 0; persist_uid != "" && connected && connection_lost(err); attempt++ {
 		drain_potential_tty_garbage(term)
 		if err = term.Tcsetattr(tty.TCSANOW, &pre_launch_termios); err != nil {
 			return 1, fmt.Errorf("Failed to restore terminal attributes with error: %w", err)
@@ -1034,21 +1035,29 @@ func run_ssh(ssh_args, server_args, found_extra_args []string, ssh_config_channe
 			data_shm = nil
 		}
 		if host_opts.Share_connections {
+			// other windows share the master, stop it only if its connection is dead
 			master_checked = false
 			if master_is_functional() {
-				stop_master()
+				ctx, cancel := context.WithTimeout(context.Background(), stale_master_timeout)
+				if !master_responds(ctx, cmd[:len(cmd)-2], hostname) {
+					stop_master()
+				}
+				cancel()
 			}
 		}
 		cd.request_data = need_to_request_data_without_master
 		delay := reconnect_delay(attempt)
-		fmt.Fprintf(os.Stderr, "\r\nThe connection was lost, reconnecting in %s...\r\n", delay)
+		fmt.Fprintf(os.Stderr, "\r\nssh failed, attaching again in %s...\r\n", delay)
 		time.Sleep(delay)
 		cd.remote_args = reattach_args(persist_uid)
+		launched = time.Now()
 		if c, err = launch(); err != nil {
 			return 1, err
 		}
-		started = time.Now()
 		err = c.Wait()
+		if time.Since(launched) > persist_connected_after {
+			attempt = -1
+		}
 	}
 	drain_potential_tty_garbage(term)
 	if err != nil {

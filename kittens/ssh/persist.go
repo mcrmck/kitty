@@ -34,6 +34,9 @@ func connection_lost(err error) bool {
 	return ok && exit_err.ExitCode() == 255
 }
 
+// A session that ran this long was connected, see connection_lost()
+const persist_connected_after = 10 * time.Second
+
 func reconnect_delay(attempt int) time.Duration {
 	return min(time.Second<<min(attempt, 5), 30*time.Second)
 }
