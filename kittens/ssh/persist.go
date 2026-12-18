@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/kovidgoyal/kitty/tools/utils/shlex"
@@ -30,10 +31,18 @@ func reattach_args(uid string) []string {
 	return []string{"kitten", "daemon", "attach", "--uid", uid, "--take-over"}
 }
 
-// Whether ssh failed rather than the remote command, ssh then exits with 255
+// Whether ssh failed rather than the remote command, ssh then exits with 255,
+// or was killed. Not by an interrupt, which the user sent. Closing the window
+// hangs up the kitten too, so it does not attach again then.
 func connection_lost(err error) bool {
 	exit_err, ok := errors.AsType[*exec.ExitError](err)
-	return ok && exit_err.ExitCode() == 255
+	if !ok {
+		return false
+	}
+	if ws, ok := exit_err.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return ws.Signal() != syscall.SIGINT
+	}
+	return exit_err.ExitCode() == 255
 }
 
 // A session that ran this long was connected, see connection_lost()

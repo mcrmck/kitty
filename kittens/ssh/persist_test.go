@@ -27,7 +27,7 @@ func TestPersistArgs(t *testing.T) {
 }
 
 func TestConnectionLost(t *testing.T) {
-	for code, want := range map[string]bool{"exit 255": true, "exit 1": false, "exit 0": false} {
+	for code, want := range map[string]bool{"exit 255": true, "exit 1": false, "exit 0": false, "kill -9 $$": true, "kill -INT $$": false} {
 		if got := connection_lost(exec.Command("sh", "-c", code).Run()); got != want {
 			t.Fatalf("%s: %v", code, got)
 		}
