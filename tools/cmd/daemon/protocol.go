@@ -95,9 +95,11 @@ type session_info struct {
 }
 
 type response struct {
-	Error    string         `json:"error,omitempty"`
-	Window   int            `json:"window,omitempty"`
-	Uid      string         `json:"uid,omitempty"`
+	Error  string `json:"error,omitempty"`
+	Window int    `json:"window,omitempty"`
+	Uid    string `json:"uid,omitempty"`
+	// The exit status of the window of the status command, if it exited
+	Exited   *int           `json:"exited,omitempty"`
 	Sessions []session_info `json:"sessions,omitempty"`
 }
 

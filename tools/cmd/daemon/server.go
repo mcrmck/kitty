@@ -858,8 +858,15 @@ func (d *daemon) handle(conn net.Conn) {
 				if c.send(frame_exit, must_json(status)) != nil {
 					return
 				}
-				if kind, _, err := read_frame(conn, nil); err != nil || kind != frame_exit {
-					return
+				// after the input typed before the client got it, if any
+				for {
+					kind, _, err := read_frame(conn, nil)
+					if err != nil {
+						return
+					}
+					if kind == frame_exit {
+						break
+					}
 				}
 			}
 			_, _ = d.take_exited(req.Uid)
@@ -868,6 +875,16 @@ func (d *daemon) handle(conn net.Conn) {
 	}
 	var w *window
 	switch req.Cmd {
+	case "status":
+		// whether the window with the uid exists, or exited with its status kept
+		if status, found := d.exited_status(req.Uid); found && req.Uid != "" {
+			reply(response{Uid: req.Uid, Exited: &status})
+		} else if w = d.find_window(&req); w != nil {
+			reply(response{Window: w.id, Uid: w.uid})
+		} else {
+			reply(response{Error: window_desc(&req)})
+		}
+		return
 	case "list":
 		reply(response{Sessions: d.list()})
 		return
