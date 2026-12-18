@@ -29,26 +29,36 @@ var _ = fmt.Print
 
 type options struct {
 	Domain     string
+	To         string
 	Session    string
 	Name       string
+	TakeOver   bool
 	Scrollback int
 }
 
 // The options of each command, GetOptionValues() wants a field for each option and only those
-type domain_options struct{ Domain string }
-type run_options struct{ Domain, Session, Name string }
+type domain_options struct{ Domain, To string }
+type run_options struct {
+	Domain, To, Session, Name string
+	TakeOver                  bool
+}
+type attach_options struct {
+	Domain, To string
+	TakeOver   bool
+}
 type serve_options struct {
-	Domain     string
-	Scrollback int
+	Domain, ListenOn string
+	Scrollback       int
 }
 
-// Connect to the daemon of the domain, starting it if it is not running
-func connect(domain string, start bool) (net.Conn, error) {
-	path, err := socket_path(domain)
+// Connect to the daemon of the domain at the address to, see daemon_address(),
+// starting it if it is not running
+func connect(domain, to string, start bool) (net.Conn, error) {
+	network, path, err := daemon_address(domain, to)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := net.Dial("unix", path)
+	conn, err := net.Dial(network, path)
 	if err == nil || !start {
 		return conn, err
 	}
@@ -57,6 +67,9 @@ func connect(domain string, start bool) (net.Conn, error) {
 		return nil, err
 	}
 	cmd := exec.Command(exe, "daemon", "serve", "--domain", domain)
+	if to != "" {
+		cmd.Args = append(cmd.Args, "--listen-on", to)
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Dir = "/"
 	if err = cmd.Start(); err != nil {
@@ -64,7 +77,7 @@ func connect(domain string, start bool) (net.Conn, error) {
 	}
 	go func() { _ = cmd.Wait() }()
 	for range 100 {
-		if conn, err = net.Dial("unix", path); err == nil {
+		if conn, err = net.Dial(network, path); err == nil {
 			return conn, nil
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -74,9 +87,9 @@ func connect(domain string, start bool) (net.Conn, error) {
 
 // Connect and send the request, connecting again if the daemon closed the
 // connection without a response, which it does when it is exiting
-func connect_and_request(domain string, start bool, req request) (conn net.Conn, resp response, err error) {
+func connect_and_request(domain, to string, start bool, req request) (conn net.Conn, resp response, err error) {
 	for i := 0; ; i++ {
-		if conn, err = connect(domain, start); err != nil {
+		if conn, err = connect(domain, to, start); err != nil {
 			return
 		}
 		resp, err = request_response(conn, req)
@@ -98,6 +111,7 @@ const reset_terminal = "\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\
 	"\x1b[?1l\x1b>\x1b[<99u\x1b[=0u\x1b[?25h\x1b[?7h\x1b[0 q\x1b7\x1b[r\x1b8\x1b[?6l\x1b[m"
 
 func request_response(conn net.Conn, req request) (resp response, err error) {
+	req.Version = protocol_version
 	if err = write_json_frame(conn, frame_request, req); err != nil {
 		return
 	}
@@ -134,10 +148,10 @@ func attach(opts *options, req request) (rc int, err error) {
 	// terminal is used for other things after
 	msg := ""
 	defer func() { _ = term.WriteAllString(reset_terminal + msg) }()
-	req.Size = term_size(term)
+	req.Size, req.TakeOver = term_size(term), opts.TakeOver
 	var typed []byte
 	req.Terminal, typed = query_terminal(term)
-	conn, _, err := connect_and_request(opts.Domain, req.Cmd == "run", req)
+	conn, _, err := connect_and_request(opts.Domain, opts.To, req.Cmd == "run", req)
 	if err != nil {
 		return 1, err
 	}
@@ -211,7 +225,7 @@ func recover_to(conn net.Conn) {
 }
 
 func list(opts *options) (err error) {
-	conn, err := connect(opts.Domain, false)
+	conn, err := connect(opts.Domain, opts.To, false)
 	if err != nil {
 		return fmt.Errorf("No daemon is running for the domain %q", opts.Domain)
 	}
@@ -252,7 +266,7 @@ func session_arg(s string) string {
 
 // A kitty session file that attaches to all the windows of the session, one per tab
 func session_file(opts *options, name string) (err error) {
-	conn, err := connect(opts.Domain, false)
+	conn, err := connect(opts.Domain, opts.To, false)
 	if err != nil {
 		return fmt.Errorf("No daemon is running for the domain %q", opts.Domain)
 	}
@@ -273,12 +287,17 @@ func session_file(opts *options, name string) (err error) {
 			title := strings.Join(strings.Fields(w.Title), " ")
 			fmt.Printf("new_tab %s\n", session_value(title))
 			args := []string{exe, "daemon"}
+			// the windows of the session are wanted in this kitty, even when attached elsewhere
+			common := []string{"--domain", opts.Domain, "--take-over"}
+			if opts.To != "" {
+				common = append(common, "--to", opts.To)
+			}
 			if w.Name != "" {
 				// running the program again if it exited, the session file keeps working
-				args = append(args, "run", "--domain", opts.Domain, "--session", name, "--name", w.Name, "--")
+				args = append(append(append(args, "run"), common...), "--session", name, "--name", w.Name, "--")
 				args = append(args, w.Argv...)
 			} else {
-				args = append(args, "attach", "--domain", opts.Domain, name, strconv.Itoa(w.Id))
+				args = append(append(append(args, "attach"), common...), name, strconv.Itoa(w.Id))
 			}
 			line := "launch --cwd " + session_arg(w.Cwd)
 			for _, a := range args {
@@ -313,6 +332,12 @@ func EntryPoint(root *cli.Command) {
 	})
 	add_domain := func(sc *cli.Command) {
 		sc.Add(cli.OptionSpec{Name: "--domain", Default: "default", Help: "The domain of the sessions, each has its own daemon"})
+		if sc.Name != "serve" {
+			sc.Add(cli.OptionSpec{Name: "--to", Help: "The address of the daemon, like those of :option:`kitty --listen-on`, only unix: for now. By default a socket of the domain that only you can access."})
+		}
+	}
+	add_take_over := func(sc *cli.Command) {
+		sc.Add(cli.OptionSpec{Name: "--take-over", Type: "bool-set", Help: "Attach even if the window is attached in another terminal, which is detached from it"})
 	}
 	get := func(cmd *cli.Command) error {
 		var err error
@@ -320,15 +345,19 @@ func EntryPoint(root *cli.Command) {
 		case "run":
 			var o run_options
 			err = cmd.GetOptionValues(&o)
-			opts.Domain, opts.Session, opts.Name = o.Domain, o.Session, o.Name
+			opts.Domain, opts.To, opts.Session, opts.Name, opts.TakeOver = o.Domain, o.To, o.Session, o.Name, o.TakeOver
+		case "attach":
+			var o attach_options
+			err = cmd.GetOptionValues(&o)
+			opts.Domain, opts.To, opts.TakeOver = o.Domain, o.To, o.TakeOver
 		case "serve":
 			var o serve_options
 			err = cmd.GetOptionValues(&o)
-			opts.Domain, opts.Scrollback = o.Domain, o.Scrollback
+			opts.Domain, opts.To, opts.Scrollback = o.Domain, o.ListenOn, o.Scrollback
 		default:
 			var o domain_options
 			err = cmd.GetOptionValues(&o)
-			opts.Domain = o.Domain
+			opts.Domain, opts.To = o.Domain, o.To
 		}
 		if err != nil {
 			return err
@@ -348,6 +377,7 @@ func EntryPoint(root *cli.Command) {
 		},
 	})
 	add_domain(sc)
+	add_take_over(sc)
 	sc.Add(cli.OptionSpec{Name: "--session", Default: "main", Help: "The name of the session to run the program in"})
 	sc.Add(cli.OptionSpec{Name: "--name", Help: "A name for the window. If the session has a window with the name, attach to it rather than running the program. Then a kitty session file that runs programs in named windows attaches to them again when they are still running."})
 	sc = parent.AddSubCommand(&cli.Command{
@@ -366,6 +396,7 @@ func EntryPoint(root *cli.Command) {
 		},
 	})
 	add_domain(sc)
+	add_take_over(sc)
 	sc = parent.AddSubCommand(&cli.Command{
 		Name:             "kill",
 		ShortDescription: "Hang up the program in a window of a session of the daemon",
@@ -378,7 +409,7 @@ func EntryPoint(root *cli.Command) {
 			if err != nil {
 				return 1, err
 			}
-			conn, err := connect(opts.Domain, false)
+			conn, err := connect(opts.Domain, opts.To, false)
 			if err != nil {
 				return 1, err
 			}
@@ -421,12 +452,13 @@ func EntryPoint(root *cli.Command) {
 			if err := get(cmd); err != nil {
 				return 1, err
 			}
-			if err := serve(opts.Domain, uint(max(0, opts.Scrollback)), nil); err != nil {
+			if err := serve(opts.Domain, opts.To, uint(max(0, opts.Scrollback)), nil); err != nil {
 				return 1, err
 			}
 			return 0, nil
 		},
 	})
 	add_domain(sc)
+	sc.Add(cli.OptionSpec{Name: "--listen-on", Help: "The address to listen on, like those of :option:`kitty --listen-on`, only unix: for now. By default a socket of the domain that only you can access."})
 	sc.Add(cli.OptionSpec{Name: "--scrollback", Default: "10000", Type: "int", Help: "The number of lines of scrollback of each window"})
 }
