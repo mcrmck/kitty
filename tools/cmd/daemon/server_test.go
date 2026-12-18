@@ -520,6 +520,10 @@ func TestDaemonExitedWhileDetached(t *testing.T) {
 	if kind, payload, err = read_frame(conn, nil); err != nil || kind != frame_exit || string(payload) != "3" {
 		t.Fatalf("running again without acknowledging: %c %q %v", kind, payload, err)
 	}
+	// clients send what was typed while querying the terminal first
+	if err = write_frame(conn, frame_data, []byte("typed")); err != nil {
+		t.Fatal(err)
+	}
 	if err = write_frame(conn, frame_exit, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -647,5 +651,29 @@ func TestDaemonExitAcknowledged(t *testing.T) {
 	conn = dial()
 	if _, err := request_response(conn, request{Cmd: "attach", Uid: "u-2"}); err == nil {
 		t.Fatal("the exit status did not expire")
+	}
+}
+
+func TestDaemonStatus(t *testing.T) {
+	dial := start_daemon(t)
+	conn := dial()
+	if _, err := request_response(conn, request{Cmd: "run", Session: "s", Name: "w", Uid: "u-1", Size: win_size{Columns: 20, Lines: 5},
+		Argv: []string{"/bin/sh", "-c", "exec sleep 60"}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	status := func(uid string) (response, error) {
+		c := dial()
+		defer func() { _ = c.Close() }()
+		return request_response(c, request{Cmd: "status", Uid: uid})
+	}
+	if resp, err := status("u-1"); err != nil || resp.Window == 0 || resp.Exited != nil {
+		t.Fatalf("running: %+v %v", resp, err)
+	}
+	if _, err := status("u-2"); err == nil {
+		t.Fatal("an unknown uid")
+	}
+	if _, err := status(""); err == nil {
+		t.Fatal("no uid")
 	}
 }

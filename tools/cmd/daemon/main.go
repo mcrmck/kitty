@@ -418,6 +418,35 @@ func EntryPoint(root *cli.Command) {
 	add_take_over(sc)
 	sc.Add(cli.OptionSpec{Name: "--uid", Help: "Attach to the window with this uid, in any session, rather than to the session and window given as arguments"})
 	sc = parent.AddSubCommand(&cli.Command{
+		Name:             "status",
+		ShortDescription: "Whether the window with the uid is running, or exited, with its exit status. Fails if there is no such window.",
+		Usage:            "[options] uid",
+		Run: func(cmd *cli.Command, args []string) (int, error) {
+			if err := get(cmd); err != nil {
+				return 1, err
+			}
+			if len(args) != 1 {
+				return 1, errors.New("Give the uid of the window")
+			}
+			conn, err := connect(opts.Domain, opts.To, false)
+			if err != nil {
+				return 1, fmt.Errorf("No daemon is running for the domain %q", opts.Domain)
+			}
+			defer func() { _ = conn.Close() }()
+			resp, err := request_response(conn, request{Cmd: "status", Uid: args[0]})
+			if err != nil {
+				return 1, err
+			}
+			if resp.Exited != nil {
+				fmt.Println("exited", *resp.Exited)
+			} else {
+				fmt.Println("running")
+			}
+			return 0, nil
+		},
+	})
+	add_domain(sc)
+	sc = parent.AddSubCommand(&cli.Command{
 		Name:             "kill",
 		ShortDescription: "Hang up the program in a window of a session of the daemon",
 		Usage:            "[options] session window",
