@@ -107,7 +107,7 @@ func TestDaemon(t *testing.T) {
 		Argv: []string{"/bin/sh", "-c", `printf '\033[31mhello\033[m\n'; read x; printf 'got:%s\n' "$x"; exec sleep 60`}}
 	conn := dial()
 	resp, err := request_response(conn, run)
-	if err != nil || resp.Window == 0 {
+	if err != nil || resp.Window == 0 || resp.Uid == "" {
 		t.Fatalf("run: %+v %v", resp, err)
 	}
 	read_until(t, conn, "hello")
@@ -376,5 +376,80 @@ func TestDaemonAddress(t *testing.T) {
 	}
 	if _, _, err := daemon_address("d", "tcp:localhost:1234"); err == nil {
 		t.Fatal("tcp was accepted")
+	}
+}
+
+// A change of the size in pixels only does not resize the screen, which resets the margins
+func TestDaemonPixelResize(t *testing.T) {
+	dial := start_daemon(t)
+	conn := dial()
+	if resp, err := request_response(conn, request{Cmd: "run", Session: "s", Name: "w",
+		Size: win_size{Columns: 20, Lines: 5, Width: 200, Height: 100},
+		Argv: []string{"/bin/sh", "-c", `printf '\033[2;4rmargins'; exec sleep 60`}}); err != nil || resp.Window == 0 {
+		t.Fatalf("run: %+v %v", resp, err)
+	}
+	read_until(t, conn, "margins")
+	_ = conn.Close()
+	conn = dial()
+	if _, err := request_response(conn, request{Cmd: "attach", Session: "s", Name: "w",
+		Size: win_size{Columns: 20, Lines: 5, Width: 100, Height: 50}}); err != nil {
+		t.Fatal(err)
+	}
+	read_until(t, conn, "\x1b[2;4r")
+}
+
+// A file that is not a socket is not replaced by the socket of a daemon
+func TestDaemonListenOnFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan error, 1)
+	go func() { _ = serve("file", "unix:"+path, 100, started) }()
+	if err := <-started; err == nil {
+		t.Fatal("a daemon listened in place of a file")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "x" {
+		t.Fatalf("the file was changed: %q %v", b, err)
+	}
+}
+
+// Running with the uid of a window attaches to it rather than running the
+// program again, attaching by uid finds it in any session
+func TestDaemonUid(t *testing.T) {
+	dial := start_daemon(t)
+	run := request{Cmd: "run", Session: "s", Name: "w", Uid: "u-1", Size: win_size{Columns: 20, Lines: 5},
+		Argv: []string{"/bin/sh", "-c", `echo started; exec sleep 60`}}
+	conn := dial()
+	resp, err := request_response(conn, run)
+	if err != nil || resp.Uid != "u-1" {
+		t.Fatalf("run: %+v %v", resp, err)
+	}
+	read_until(t, conn, "started")
+	_ = conn.Close()
+	run.Name, run.Session = "", "other"
+	conn = dial()
+	if resp2, err := request_response(conn, run); err != nil || resp2.Window != resp.Window {
+		t.Fatalf("run with the uid again: %+v %v, first: %+v", resp2, err, resp)
+	}
+	_ = conn.Close()
+	conn = dial()
+	if resp2, err := request_response(conn, request{Cmd: "attach", Uid: "u-1"}); err != nil || resp2.Window != resp.Window {
+		t.Fatalf("attach by uid: %+v %v", resp2, err)
+	}
+	_ = conn.Close()
+	conn = dial()
+	if _, err := request_response(conn, request{Cmd: "attach", Uid: "u-2"}); err == nil {
+		t.Fatal("attached to a window with another uid")
+	}
+	_ = conn.Close()
+	conn = dial()
+	if _, err := request_response(conn, request{Cmd: "attach", Uid: "u 1"}); err == nil || !strings.Contains(err.Error(), "uid") {
+		t.Fatalf("an invalid uid: %v", err)
+	}
+	lconn := dial()
+	list, err := request_response(lconn, request{Cmd: "list"})
+	if err != nil || len(list.Sessions) != 1 || list.Sessions[0].Windows[0].Uid != "u-1" {
+		t.Fatalf("list: %+v %v", list, err)
 	}
 }

@@ -4,6 +4,7 @@ package daemon
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -174,6 +175,7 @@ func (c *client) finish(at_once bool) {
 
 type window struct {
 	id      int
+	uid     string
 	name    string
 	session *session
 	argv    []string
@@ -394,7 +396,10 @@ func (d *daemon) new_window(sess_name string, req *request, before_start func(*w
 		sess = &session{name: sess_name}
 		d.sessions[sess_name] = sess
 	}
-	w.session, w.name = sess, req.Name
+	w.session, w.name, w.uid = sess, req.Name, req.Uid
+	if w.uid == "" {
+		w.uid = rand.Text()
+	}
 	sess.windows = append(sess.windows, w)
 	d.had_windows = true
 	d.mu.Unlock()
@@ -471,10 +476,15 @@ func (w *window) resize(size win_size) {
 	if size.Columns == 0 || size.Lines == 0 || size == w.size {
 		return
 	}
+	grid_changed := size.Columns != w.size.Columns || size.Lines != w.size.Lines
 	w.size = size
 	w.set_cell_size()
-	if err := w.screen.Resize(uint(size.Lines), uint(size.Columns)); err != nil {
-		fmt.Fprintln(os.Stderr, "Failed to resize the screen:", err)
+	// as kitty, which does not resize the screen when only the cell size
+	// changed, a resize resets the margins, among others
+	if grid_changed {
+		if err := w.screen.Resize(uint(size.Lines), uint(size.Columns)); err != nil {
+			fmt.Fprintln(os.Stderr, "Failed to resize the screen:", err)
+		}
 	}
 	_ = unix.IoctlSetWinsize(int(w.master.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Row: size.Lines, Col: size.Columns, Xpixel: size.Width, Ypixel: size.Height})
 }
@@ -634,9 +644,21 @@ func (d *daemon) remove_window(w *window) {
 }
 
 // The window with the id, or the name if it is not empty
-func (d *daemon) find_window(sess string, id int, name string) *window {
+// The window with the uid of the request, in any session, or with its number or name in its session
+func (d *daemon) find_window(req *request) *window {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if req.Uid != "" {
+		for _, s := range d.sessions {
+			for _, w := range s.windows {
+				if w.uid == req.Uid {
+					return w
+				}
+			}
+		}
+		return nil
+	}
+	sess, id, name := req.Session, req.Window, req.Name
 	if s := d.sessions[sess]; s != nil {
 		for _, w := range s.windows {
 			if (name != "" && w.name == name) || (name == "" && w.id == id) {
@@ -647,14 +669,13 @@ func (d *daemon) find_window(sess string, id int, name string) *window {
 	return nil
 }
 
-// The window with the name of the request, or a new window running its program
-// The window with the name of the request, or a new window, in which case
-// it is attached to by before_start and started is true
+// The window with the uid or name of the request, or a new window, in which
+// case it is attached to by before_start and started is true
 func (d *daemon) find_or_run(req *request, before_start func(*window)) (w *window, started bool, err error) {
-	if req.Name != "" {
+	if req.Name != "" || req.Uid != "" {
 		d.run_mu.Lock()
 		defer d.run_mu.Unlock()
-		if w := d.find_window(req.Session, 0, req.Name); w != nil {
+		if w := d.find_window(req); w != nil {
 			return w, false, nil
 		}
 	}
@@ -663,6 +684,9 @@ func (d *daemon) find_or_run(req *request, before_start func(*window)) (w *windo
 }
 
 func window_desc(req *request) string {
+	if req.Uid != "" {
+		return fmt.Sprintf("No window with the uid %q", req.Uid)
+	}
 	if req.Name != "" {
 		return fmt.Sprintf("No window named %q in the session %q", req.Name, req.Session)
 	}
@@ -683,7 +707,7 @@ func (d *daemon) list() (ans []session_info) {
 		windows := slices.Clone(s.windows)
 		d.mu.Unlock()
 		for _, w := range windows {
-			wi := window_info{Id: w.id, Name: w.name, Argv: w.argv, Cwd: w.cwd, Pid: w.cmd.Process.Pid}
+			wi := window_info{Id: w.id, Uid: w.uid, Name: w.name, Argv: w.argv, Cwd: w.cwd, Pid: w.cmd.Process.Pid}
 			// the state of the window belongs to its loop
 			if !w.run_in_loop(func() { wi.Title, wi.Client, wi.Size = w.title, w.client != nil, w.size }) {
 				continue
@@ -730,6 +754,12 @@ func (d *daemon) handle(conn net.Conn) {
 			d.domain, protocol_version, req.Version)})
 		return
 	}
+	if req.Uid != "" {
+		if err = check_uid(req.Uid); err != nil {
+			reply(response{Error: err.Error()})
+			return
+		}
+	}
 	var w *window
 	switch req.Cmd {
 	case "list":
@@ -748,7 +778,7 @@ func (d *daemon) handle(conn net.Conn) {
 		}
 		started := false
 		if w, started, err = d.find_or_run(&req, func(w *window) {
-			reply(response{Window: w.id})
+			reply(response{Window: w.id, Uid: w.uid})
 			w.attach(c, req.Size, req.Terminal)
 		}); err != nil {
 			reply(response{Error: err.Error()})
@@ -760,7 +790,7 @@ func (d *daemon) handle(conn net.Conn) {
 			return
 		}
 	case "attach", "kill":
-		if w = d.find_window(req.Session, req.Window, req.Name); w == nil {
+		if w = d.find_window(&req); w == nil {
 			reply(response{Error: window_desc(&req)})
 			return
 		}
@@ -782,7 +812,7 @@ func (d *daemon) handle(conn net.Conn) {
 		}
 		if !w.run_in_loop(func() {
 			if attached_elsewhere = w.client != nil && !req.TakeOver; !attached_elsewhere {
-				reply(response{Window: w.id})
+				reply(response{Window: w.id, Uid: w.uid})
 				w.attach(c, req.Size, req.Terminal)
 			}
 		}) {
@@ -842,6 +872,22 @@ func (d *daemon) read_client(c *client, w *window) {
 	}
 }
 
+// Remove the socket left at path by a daemon that is gone. A file that is not
+// a socket of ours is kept, the address may have been given by mistake.
+func remove_socket(path string) error {
+	st, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if st.Mode().Type() != os.ModeSocket || !owned_by_us(st) {
+		return fmt.Errorf("%s exists and is not a socket of yours, refusing to replace it", path)
+	}
+	return os.Remove(path)
+}
+
 func serve(domain, listen_on string, scrollback uint, started chan<- error) (err error) {
 	ready := false
 	defer func() {
@@ -879,8 +925,10 @@ func serve(domain, listen_on string, scrollback uint, started chan<- error) (err
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
-		_ = os.Remove(path)
-		defer func() { _ = os.Remove(path) }()
+		if err = remove_socket(path); err != nil {
+			return err
+		}
+		defer func() { _ = remove_socket(path) }()
 	}
 	l, err := net.Listen(network, path)
 	if err != nil {

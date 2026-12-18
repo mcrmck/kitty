@@ -32,6 +32,7 @@ type options struct {
 	To         string
 	Session    string
 	Name       string
+	Uid        string
 	TakeOver   bool
 	Scrollback int
 }
@@ -39,12 +40,12 @@ type options struct {
 // The options of each command, GetOptionValues() wants a field for each option and only those
 type domain_options struct{ Domain, To string }
 type run_options struct {
-	Domain, To, Session, Name string
-	TakeOver                  bool
+	Domain, To, Session, Name, Uid string
+	TakeOver                       bool
 }
 type attach_options struct {
-	Domain, To string
-	TakeOver   bool
+	Domain, To, Uid string
+	TakeOver        bool
 }
 type serve_options struct {
 	Domain, ListenOn string
@@ -297,7 +298,8 @@ func session_file(opts *options, name string) (err error) {
 				args = append(append(append(args, "run"), common...), "--session", name, "--name", w.Name, "--")
 				args = append(args, w.Argv...)
 			} else {
-				args = append(append(append(args, "attach"), common...), name, strconv.Itoa(w.Id))
+				// not its number, which a new daemon uses again for another window
+				args = append(append(append(args, "attach"), common...), "--uid", w.Uid)
 			}
 			line := "launch --cwd " + session_arg(w.Cwd)
 			for _, a := range args {
@@ -345,11 +347,11 @@ func EntryPoint(root *cli.Command) {
 		case "run":
 			var o run_options
 			err = cmd.GetOptionValues(&o)
-			opts.Domain, opts.To, opts.Session, opts.Name, opts.TakeOver = o.Domain, o.To, o.Session, o.Name, o.TakeOver
+			opts.Domain, opts.To, opts.Session, opts.Name, opts.Uid, opts.TakeOver = o.Domain, o.To, o.Session, o.Name, o.Uid, o.TakeOver
 		case "attach":
 			var o attach_options
 			err = cmd.GetOptionValues(&o)
-			opts.Domain, opts.To, opts.TakeOver = o.Domain, o.To, o.TakeOver
+			opts.Domain, opts.To, opts.Uid, opts.TakeOver = o.Domain, o.To, o.Uid, o.TakeOver
 		case "serve":
 			var o serve_options
 			err = cmd.GetOptionValues(&o)
@@ -373,30 +375,37 @@ func EntryPoint(root *cli.Command) {
 				return 1, err
 			}
 			cwd, _ := os.Getwd()
-			return attach(&opts, request{Cmd: "run", Session: opts.Session, Name: opts.Name, Argv: args, Cwd: cwd, Env: os.Environ()})
+			return attach(&opts, request{Cmd: "run", Session: opts.Session, Name: opts.Name, Uid: opts.Uid, Argv: args, Cwd: cwd, Env: os.Environ()})
 		},
 	})
 	add_domain(sc)
 	add_take_over(sc)
 	sc.Add(cli.OptionSpec{Name: "--session", Default: "main", Help: "The name of the session to run the program in"})
+	sc.Add(cli.OptionSpec{Name: "--uid", Help: "A uid for the window, unique among those of all sessions. If there is a window with the uid, attach to it rather than running the program, so running again after the connection to the daemon was lost does not run the program twice."})
 	sc.Add(cli.OptionSpec{Name: "--name", Help: "A name for the window. If the session has a window with the name, attach to it rather than running the program. Then a kitty session file that runs programs in named windows attaches to them again when they are still running."})
 	sc = parent.AddSubCommand(&cli.Command{
 		Name:             "attach",
 		ShortDescription: "Attach to a window of a session of the daemon",
-		Usage:            "[options] session window",
+		Usage:            "[options] [session window]",
 		Run: func(cmd *cli.Command, args []string) (int, error) {
 			if err := get(cmd); err != nil {
 				return 1, err
 			}
-			req, err := window_args("attach", args)
-			if err != nil {
-				return 1, err
+			req := request{Cmd: "attach", Uid: opts.Uid}
+			if opts.Uid == "" {
+				var err error
+				if req, err = window_args("attach", args); err != nil {
+					return 1, err
+				}
+			} else if len(args) > 0 {
+				return 1, errors.New("Give either --uid or the session and window, not both")
 			}
 			return attach(&opts, req)
 		},
 	})
 	add_domain(sc)
 	add_take_over(sc)
+	sc.Add(cli.OptionSpec{Name: "--uid", Help: "Attach to the window with this uid, in any session, rather than to the session and window given as arguments"})
 	sc = parent.AddSubCommand(&cli.Command{
 		Name:             "kill",
 		ShortDescription: "Hang up the program in a window of a session of the daemon",

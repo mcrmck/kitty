@@ -48,7 +48,12 @@ type request struct {
 	Session string `json:"session,omitempty"`
 	Window  int    `json:"window,omitempty"`
 	// The name of the window, run attaches to the window with the name if there is one
-	Name string   `json:"name,omitempty"`
+	Name string `json:"name,omitempty"`
+	// The uid of the window, in any session. Unlike its number it is not used
+	// again by a new daemon. run attaches to the window with the uid if there
+	// is one, so that running again after the connection was lost while
+	// running does not run the program twice, see check_uid()
+	Uid  string   `json:"uid,omitempty"`
 	Argv []string `json:"argv,omitempty"`
 	Cwd  string   `json:"cwd,omitempty"`
 	Env  []string `json:"env,omitempty"`
@@ -71,6 +76,7 @@ type terminal_info struct {
 
 type window_info struct {
 	Id     int      `json:"id"`
+	Uid    string   `json:"uid"`
 	Name   string   `json:"name,omitempty"`
 	Argv   []string `json:"argv"`
 	Title  string   `json:"title"`
@@ -88,6 +94,7 @@ type session_info struct {
 type response struct {
 	Error    string         `json:"error,omitempty"`
 	Window   int            `json:"window,omitempty"`
+	Uid      string         `json:"uid,omitempty"`
 	Sessions []session_info `json:"sessions,omitempty"`
 }
 
@@ -154,6 +161,15 @@ func check_name(what, name string) error {
 	if strings.Trim(name, "0123456789") == "" {
 		// it would be taken for the id of a window
 		return fmt.Errorf("The name of a %s must not be only digits, not: %q", what, name)
+	}
+	return nil
+}
+
+var valid_uid = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+func check_uid(uid string) error {
+	if !valid_uid.MatchString(uid) {
+		return fmt.Errorf("The uid of a window must be 1 to 64 letters, digits, underscores or hyphens, not: %q", uid)
 	}
 	return nil
 }
