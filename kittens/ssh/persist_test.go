@@ -4,6 +4,7 @@ package ssh
 
 import (
 	"errors"
+	"os"
 	"os/exec"
 	"slices"
 	"testing"
@@ -36,5 +37,33 @@ func TestConnectionLost(t *testing.T) {
 	}
 	if reconnect_delay(0) != time.Second || reconnect_delay(3) != 8*time.Second || reconnect_delay(100) != 30*time.Second {
 		t.Fatal("reconnect delays")
+	}
+}
+
+func TestWindowExists(t *testing.T) {
+	probe_for = 2 * time.Second
+	defer func() { probe_for = time.Minute }()
+	dir := t.TempDir()
+	fake := func(script string) []string {
+		p := dir + "/ssh"
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"+script+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return []string{p}
+	}
+	if !window_exists(fake("exit 0"), "u") {
+		t.Fatal("the status command succeeded")
+	}
+	if window_exists(fake("exit 1"), "u") {
+		t.Fatal("the status command failed")
+	}
+	// ssh fails until the host is back
+	marker := dir + "/tries"
+	if !window_exists(fake(`echo x >> `+marker+`; [ $(wc -l < `+marker+`) -ge 2 ] || exit 255`), "u") {
+		t.Fatal("the host came back")
+	}
+	start := time.Now()
+	if window_exists(fake("exit 255"), "u") || time.Since(start) < probe_for {
+		t.Fatal("a host that never comes back")
 	}
 }
