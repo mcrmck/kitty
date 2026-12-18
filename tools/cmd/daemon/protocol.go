@@ -84,6 +84,8 @@ type window_info struct {
 	Pid    int      `json:"pid"`
 	Client bool     `json:"attached"`
 	Size   win_size `json:"size"`
+	// The exit status of a window that exited while no client was attached, see request.Uid
+	Exited *int `json:"exited,omitempty"`
 }
 
 type session_info struct {

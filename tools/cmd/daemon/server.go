@@ -51,11 +51,22 @@ type daemon struct {
 	// windows and whether it is exiting, after empty was closed
 	handling             int
 	had_windows, exiting bool
+	// Guarded by mu: the windows run with a uid given by the client that
+	// exited while no client was attached, by uid. They are kept until a
+	// client attaches to them or kills them, to get their exit status rather
+	// than running the program again, see request.Uid
+	exited map[string]*exited_window
+}
+
+type exited_window struct {
+	session, name string
+	argv          []string
+	status        int
 }
 
 // Close empty if the daemon is done, called with mu held
 func (d *daemon) check_empty() {
-	if d.had_windows && !d.exiting && len(d.sessions) == 0 && d.handling == 0 {
+	if d.had_windows && !d.exiting && len(d.sessions) == 0 && len(d.exited) == 0 && d.handling == 0 {
 		d.exiting = true
 		close(d.empty)
 	}
@@ -174,8 +185,12 @@ func (c *client) finish(at_once bool) {
 }
 
 type window struct {
-	id      int
-	uid     string
+	id  int
+	uid string
+	// Whether the uid was given by the client
+	uid_given bool
+	// Set when a client killed it, then its exit status is not kept
+	killed  atomic.Bool
 	name    string
 	session *session
 	argv    []string
@@ -396,7 +411,7 @@ func (d *daemon) new_window(sess_name string, req *request, before_start func(*w
 		sess = &session{name: sess_name}
 		d.sessions[sess_name] = sess
 	}
-	w.session, w.name, w.uid = sess, req.Name, req.Uid
+	w.session, w.name, w.uid, w.uid_given = sess, req.Name, req.Uid, req.Uid != ""
 	if w.uid == "" {
 		w.uid = rand.Text()
 	}
@@ -622,19 +637,24 @@ func (d *daemon) run_window(w *window) {
 			d.safely("in the loop of a window", f)
 		}
 	}
+	reported := false
 	if c := w.client; c != nil {
 		b, _ := json.Marshal(status)
 		w.detach(c, !c.queue(frame_exit, b))
+		reported = true
 	}
 	close(w.done)
 	close(w.input)
 	_ = w.master.Close()
-	d.remove_window(w)
+	d.remove_window(w, status, reported)
 }
 
-func (d *daemon) remove_window(w *window) {
+func (d *daemon) remove_window(w *window, status int, reported bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if w.uid_given && !reported && !w.killed.Load() {
+		d.exited[w.uid] = &exited_window{session: w.session.name, name: w.name, argv: w.argv, status: status}
+	}
 	s := w.session
 	s.windows = slices.DeleteFunc(s.windows, func(x *window) bool { return x == w })
 	if len(s.windows) == 0 {
@@ -643,7 +663,6 @@ func (d *daemon) remove_window(w *window) {
 	d.check_empty()
 }
 
-// The window with the id, or the name if it is not empty
 // The window with the uid of the request, in any session, or with its number or name in its session
 func (d *daemon) find_window(req *request) *window {
 	d.mu.Lock()
@@ -693,18 +712,41 @@ func window_desc(req *request) string {
 	return fmt.Sprintf("No window %d in the session %q", req.Window, req.Session)
 }
 
+// Take the exit status of the window that exited with the uid while no client was attached
+func (d *daemon) take_exited(uid string) (status int, found bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if e := d.exited[uid]; e != nil {
+		delete(d.exited, uid)
+		d.check_empty()
+		return e.status, true
+	}
+	return 0, false
+}
+
 func (d *daemon) list() (ans []session_info) {
 	d.mu.Lock()
-	sessions := make([]*session, 0, len(d.sessions))
-	for _, s := range d.sessions {
-		sessions = append(sessions, s)
+	names := make([]string, 0, len(d.sessions))
+	for name := range d.sessions {
+		names = append(names, name)
+	}
+	exited := map[string][]window_info{}
+	for uid, e := range d.exited {
+		if _, found := d.sessions[e.session]; !found && exited[e.session] == nil {
+			names = append(names, e.session)
+		}
+		status := e.status
+		exited[e.session] = append(exited[e.session], window_info{Uid: uid, Name: e.name, Argv: e.argv, Exited: &status})
 	}
 	d.mu.Unlock()
-	slices.SortFunc(sessions, func(a, b *session) int { return strings.Compare(a.name, b.name) })
-	for _, s := range sessions {
-		si := session_info{Name: s.name}
+	slices.Sort(names)
+	for _, name := range names {
+		si := session_info{Name: name}
 		d.mu.Lock()
-		windows := slices.Clone(s.windows)
+		var windows []*window
+		if s := d.sessions[name]; s != nil {
+			windows = slices.Clone(s.windows)
+		}
 		d.mu.Unlock()
 		for _, w := range windows {
 			wi := window_info{Id: w.id, Uid: w.uid, Name: w.name, Argv: w.argv, Cwd: w.cwd, Pid: w.cmd.Process.Pid}
@@ -714,6 +756,8 @@ func (d *daemon) list() (ans []session_info) {
 			}
 			si.Windows = append(si.Windows, wi)
 		}
+		slices.SortFunc(exited[name], func(a, b window_info) int { return strings.Compare(a.Uid, b.Uid) })
+		si.Windows = append(si.Windows, exited[name]...)
 		ans = append(ans, si)
 	}
 	return
@@ -760,6 +804,15 @@ func (d *daemon) handle(conn net.Conn) {
 			return
 		}
 	}
+	if req.Uid != "" && (req.Cmd == "run" || req.Cmd == "attach" || req.Cmd == "kill") {
+		if status, found := d.take_exited(req.Uid); found {
+			reply(response{Uid: req.Uid})
+			if req.Cmd != "kill" {
+				_ = c.send(frame_exit, must_json(status))
+			}
+			return
+		}
+	}
 	var w *window
 	switch req.Cmd {
 	case "list":
@@ -795,6 +848,7 @@ func (d *daemon) handle(conn net.Conn) {
 			return
 		}
 		if req.Cmd == "kill" {
+			w.killed.Store(true)
 			_ = syscall.Kill(-w.cmd.Process.Pid, syscall.SIGHUP)
 			reply(response{})
 			return
@@ -941,7 +995,7 @@ func serve(domain, listen_on string, scrollback uint, started chan<- error) (err
 	if err != nil {
 		return err
 	}
-	d := &daemon{domain: domain, scrollback: scrollback, sessions: map[string]*session{}, listener: l, empty: make(chan struct{})}
+	d := &daemon{domain: domain, scrollback: scrollback, sessions: map[string]*session{}, exited: map[string]*exited_window{}, listener: l, empty: make(chan struct{})}
 	if lf, lerr := os.OpenFile(filepath.Join(log_dir, domain+".log"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); lerr == nil {
 		defer func() { _ = lf.Close() }()
 		d.logger = log.New(lf, "", log.LstdFlags)
