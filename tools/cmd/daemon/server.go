@@ -75,7 +75,9 @@ var keep_exited_for, keep_acknowledged_for = 7 * 24 * time.Hour, 10 * time.Minut
 // How often expired exit statuses are dropped
 var expire_every = time.Minute
 
-// Close empty if the daemon is done, called with mu held
+// Close empty if the daemon is done, called with mu held. The exit statuses
+// kept keep it running, so it ends up to keep_acknowledged_for after its last
+// window exited, rather than at once.
 func (d *daemon) check_empty() {
 	if d.had_windows && !d.exiting && len(d.sessions) == 0 && len(d.exited) == 0 && d.handling == 0 {
 		d.exiting = true
