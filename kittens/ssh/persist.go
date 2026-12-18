@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -54,27 +55,53 @@ func status_command(uid string) string {
 	return `sh -c 'PATH="$PATH:$HOME/.local/share/kitty-ssh-kitten/kitty/bin" exec kitten daemon status ` + uid + `'`
 }
 
-// Whether the window with the uid exists on the remote host, by running
-// ssh_cmd, the ssh command line up to the host, with the status command. A
-// session that ended at once may not have connected at all, as when the host
-// name is wrong, which attaching again does not fix. The host may also have
-// become unreachable just after connecting, so it is asked again for a while.
-func window_exists(ssh_cmd []string, uid string) bool {
+type window_state int
+
+const (
+	// ssh failed, the host may not be reachable
+	window_unreachable window_state = iota
+	window_running
+	// with its exit status kept by the daemon
+	window_exited
+	// the host has no such window, or no daemon
+	window_unknown
+)
+
+// The state of the window with the uid on the remote host, by running ssh_cmd,
+// the ssh command line up to the host, with the status command
+func window_status(ssh_cmd []string, uid string) (state window_state, status int) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
 	cmd := append(slices.Clone(ssh_cmd), status_command(uid))
+	out, err := exec.CommandContext(ctx, cmd[0], cmd[1:]...).Output()
+	if err != nil {
+		if ctx.Err() != nil || connection_lost(err) {
+			return window_unreachable, 0
+		}
+		return window_unknown, 0
+	}
+	if s, found := strings.CutPrefix(strings.TrimSpace(string(out)), "exited "); found {
+		if status, err = strconv.Atoi(s); err == nil {
+			return window_exited, status
+		}
+	}
+	return window_running, 0
+}
+
+// As window_status(), asking again while the host cannot be reached, for a
+// while. A session that ended at once may not have connected at all, as when
+// the host name is wrong, or the host became unreachable just after.
+func wait_for_window_status(ssh_cmd []string, uid string) (state window_state, status int) {
 	deadline := time.Now().Add(probe_for)
 	for attempt := 0; ; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		err := exec.CommandContext(ctx, cmd[0], cmd[1:]...).Run()
-		cancel()
-		if err == nil || !connection_lost(err) || time.Now().After(deadline) {
-			// with the status command or ssh failing for good
-			return err == nil
+		if state, status = window_status(ssh_cmd, uid); state != window_unreachable || time.Now().After(deadline) {
+			return
 		}
 		time.Sleep(reconnect_delay(attempt))
 	}
 }
 
-// How long window_exists() tries to reach the host
+// How long wait_for_window_status() tries to reach the host
 var probe_for = time.Minute
 
 func reconnect_delay(attempt int) time.Duration {
