@@ -107,9 +107,11 @@ func connect_and_request(domain, to string, start bool, req request) (conn net.C
 
 // The modes a program can set in the terminal, reset: the alternate screen,
 // mouse tracking, focus, paste and color scheme reports, keyboard modes and
-// flags, the cursor, margins and the style
+// flags, the cursor, margins and the style. Origin mode is left alone,
+// resetting it moves the cursor home, and with the margins reset it addresses
+// the same cells.
 const reset_terminal = "\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1016l\x1b[?2004l\x1b[?2031l\x1b[?2048l" +
-	"\x1b[?1l\x1b>\x1b[<99u\x1b[=0u\x1b[?25h\x1b[?7h\x1b[0 q\x1b7\x1b[r\x1b8\x1b[?6l\x1b[m"
+	"\x1b[?1l\x1b>\x1b[<99u\x1b[=0u\x1b[?25h\x1b[?7h\x1b[0 q\x1b7\x1b[r\x1b8\x1b[m"
 
 func request_response(conn net.Conn, req request) (resp response, err error) {
 	req.Version = protocol_version

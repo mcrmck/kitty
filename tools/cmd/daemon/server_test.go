@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/kovidgoyal/kitty/tools/vt"
 )
 
 // Read data frames until they contain want, returns the frames read, of
@@ -521,4 +523,27 @@ func TestDaemonExitedWhileDetached(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = kconn.Close()
+}
+
+// Resetting the terminal after a client ends leaves the cursor where the
+// program left it, on the main screen
+func TestResetTerminalKeepsCursor(t *testing.T) {
+	for _, before := range []string{"\x1b[4;6H", "\x1b[2;3H\x1b[?1049h\x1b[5;9H"} {
+		screen, err := vt.NewScreen(20, 6, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := vt.NewParser(screen)
+		p.Parse([]byte(before + reset_terminal))
+		if !screen.IsMainLineBuf() {
+			t.Fatalf("%q: still on the alternate screen", before)
+		}
+		want_x, want_y := uint(5), uint(3)
+		if before != "\x1b[4;6H" {
+			want_x, want_y = 2, 1
+		}
+		if screen.Cursor.X != want_x || screen.Cursor.Y != want_y {
+			t.Fatalf("%q: the cursor moved to %d,%d", before, screen.Cursor.X, screen.Cursor.Y)
+		}
+	}
 }
