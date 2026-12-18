@@ -1029,6 +1029,13 @@ func run_ssh(ssh_args, server_args, found_extra_args []string, ssh_config_channe
 	// authenticate, which trying again does not fix, so only a session that
 	// ran for a while, and so was connected, counts as a lost connection
 	connected := time.Since(launched) > persist_connected_after
+	if !connected && persist_uid != "" && connection_lost(err) {
+		fmt.Fprint(os.Stderr, "\r\nssh failed, checking that the window is on the host...\r\n")
+		probe := slices.Clone(cmd[:insertion_point])
+		probe = append(probe, control_master_args...)
+		probe = append(probe, "-o", "BatchMode=yes", "-T", "--", hostname)
+		connected = window_exists(probe, persist_uid)
+	}
 	for attempt := 0; persist_uid != "" && connected && connection_lost(err); attempt++ {
 		drain_potential_tty_garbage(term)
 		if err = term.Tcsetattr(tty.TCSANOW, &pre_launch_termios); err != nil {

@@ -3,8 +3,10 @@
 package ssh
 
 import (
+	"context"
 	"errors"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,6 +38,35 @@ func connection_lost(err error) bool {
 
 // A session that ran this long was connected, see connection_lost()
 const persist_connected_after = 10 * time.Second
+
+// The remote command that tells whether the window with the uid exists, with
+// the kitten that the bootstrap script installs if there is none in PATH
+func status_command(uid string) string {
+	return `sh -c 'PATH="$PATH:$HOME/.local/share/kitty-ssh-kitten/kitty/bin" exec kitten daemon status ` + uid + `'`
+}
+
+// Whether the window with the uid exists on the remote host, by running
+// ssh_cmd, the ssh command line up to the host, with the status command. A
+// session that ended at once may not have connected at all, as when the host
+// name is wrong, which attaching again does not fix. The host may also have
+// become unreachable just after connecting, so it is asked again for a while.
+func window_exists(ssh_cmd []string, uid string) bool {
+	cmd := append(slices.Clone(ssh_cmd), status_command(uid))
+	deadline := time.Now().Add(probe_for)
+	for attempt := 0; ; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		err := exec.CommandContext(ctx, cmd[0], cmd[1:]...).Run()
+		cancel()
+		if err == nil || !connection_lost(err) || time.Now().After(deadline) {
+			// with the status command or ssh failing for good
+			return err == nil
+		}
+		time.Sleep(reconnect_delay(attempt))
+	}
+}
+
+// How long window_exists() tries to reach the host
+var probe_for = time.Minute
 
 func reconnect_delay(attempt int) time.Duration {
 	return min(time.Second<<min(attempt, 5), 30*time.Second)
