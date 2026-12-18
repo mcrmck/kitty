@@ -51,6 +51,11 @@ func expire_quickly(t *testing.T, acknowledged time.Duration) {
 
 func start_daemon(t *testing.T) (dial func() net.Conn) {
 	t.Helper()
+	return start_daemon_with_scrollback(t, 100)
+}
+
+func start_daemon_with_scrollback(t *testing.T, scrollback uint) (dial func() net.Conn) {
+	t.Helper()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("ptys are not supported")
 	}
@@ -62,7 +67,7 @@ func start_daemon(t *testing.T) (dial func() net.Conn) {
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	t.Setenv("XDG_RUNTIME_DIR", dir)
 	started, served := make(chan error, 1), make(chan error, 1)
-	go func() { served <- serve("test", "", 100, started) }()
+	go func() { served <- serve("test", "", scrollback, started) }()
 	if err := <-started; err != nil {
 		t.Fatal(err)
 	}

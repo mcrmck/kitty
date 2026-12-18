@@ -541,5 +541,5 @@ func EntryPoint(root *cli.Command) {
 	})
 	add_domain(sc)
 	sc.Add(cli.OptionSpec{Name: "--listen-on", Help: "The address to listen on, like those of :option:`kitty --listen-on`, only unix: for now. By default a socket of the domain that only you can access."})
-	sc.Add(cli.OptionSpec{Name: "--scrollback", Default: "10000", Type: "int", Help: "The number of lines of scrollback of each window"})
+	sc.Add(cli.OptionSpec{Name: "--scrollback", Default: "2000", Type: "int", Help: "The number of lines of scrollback of each window, kept to show them on attaching. The default is the same as for :opt:`scrollback_lines`. Each line takes about 12 bytes for each column."})
 }
