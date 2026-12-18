@@ -693,3 +693,21 @@ func TestDaemonStatus(t *testing.T) {
 		t.Fatal("no uid")
 	}
 }
+
+func TestDaemonNotRunning(t *testing.T) {
+	to := "unix:" + filepath.Join(t.TempDir(), "nope.sock")
+	if _, err := connect_to_running("x", to); err == nil || !strings.Contains(err.Error(), "No daemon is running at "+to) {
+		t.Fatalf("no daemon: %v", err)
+	}
+	// short, for the limit on the length of socket paths
+	dir, err := os.MkdirTemp("/tmp", "kd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	t.Setenv("TMPDIR", dir)
+	if _, err := connect_to_running("not-running", ""); err == nil || !strings.Contains(err.Error(), `No daemon is running for the domain "not-running"`) {
+		t.Fatalf("no daemon for the domain: %v", err)
+	}
+}
