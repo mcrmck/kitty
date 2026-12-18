@@ -1025,18 +1025,14 @@ func run_ssh(ssh_args, server_args, found_extra_args []string, ssh_config_channe
 	} else {
 		err = c.Wait()
 	}
-	// ssh exits with 255 when it fails, also when it fails to connect or
-	// authenticate, which trying again does not fix, so only a session that
-	// ran for a while, and so was connected, counts as a lost connection
+	// ssh exits with 255 when it fails, as when the connection is lost, but
+	// also when it cannot connect or authenticate, which attaching again does
+	// not fix, and when the program exits with 255. So the host is asked about
+	// the window. When it cannot be reached, as also without a password for the
+	// question, a session that ran for a while is taken to have connected.
 	connected := time.Since(launched) > persist_connected_after
-	if !connected && persist_uid != "" && connection_lost(err) {
-		fmt.Fprint(os.Stderr, "\r\nssh failed, checking that the window is on the host...\r\n")
-		probe := slices.Clone(cmd[:insertion_point])
-		probe = append(probe, control_master_args...)
-		probe = append(probe, "-o", "BatchMode=yes", "-T", "--", hostname)
-		connected = window_exists(probe, persist_uid)
-	}
-	for attempt := 0; persist_uid != "" && connected && connection_lost(err); attempt++ {
+	var exit_status *int
+	for attempt := 0; persist_uid != "" && connection_lost(err); attempt++ {
 		drain_potential_tty_garbage(term)
 		if err = term.Tcsetattr(tty.TCSANOW, &pre_launch_termios); err != nil {
 			return 1, fmt.Errorf("Failed to restore terminal attributes with error: %w", err)
@@ -1053,10 +1049,28 @@ func run_ssh(ssh_args, server_args, found_extra_args []string, ssh_config_channe
 				cancel()
 			}
 		}
+		fmt.Fprint(os.Stderr, "\r\nssh failed, asking the host about the window...\r\n")
+		probe := slices.Clone(cmd[:insertion_point])
+		probe = append(probe, control_master_args...)
+		probe = append(probe, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-T", "--", hostname)
+		state, status := window_status(probe, persist_uid)
+		if state == window_unreachable && !connected {
+			state, status = wait_for_window_status(probe, persist_uid)
+		}
+		if state == window_exited {
+			exit_status = &status
+			break
+		}
+		if state == window_unknown || (state == window_unreachable && !connected) {
+			break
+		}
+		connected = true
+		if state == window_unreachable {
+			delay := reconnect_delay(attempt)
+			fmt.Fprintf(os.Stderr, "ssh failed, attaching again in %s...\r\n", delay)
+			time.Sleep(delay)
+		}
 		cd.request_data = need_to_request_data_without_master
-		delay := reconnect_delay(attempt)
-		fmt.Fprintf(os.Stderr, "\r\nssh failed, attaching again in %s...\r\n", delay)
-		time.Sleep(delay)
 		cd.remote_args = reattach_args(persist_uid)
 		launched = time.Now()
 		if c, err = launch(); err != nil {
@@ -1068,6 +1082,9 @@ func run_ssh(ssh_args, server_args, found_extra_args []string, ssh_config_channe
 		}
 	}
 	drain_potential_tty_garbage(term)
+	if exit_status != nil {
+		return *exit_status, nil
+	}
 	if err != nil {
 		if exit_err, ok := errors.AsType[*exec.ExitError](err); ok {
 			if state := exit_err.ProcessState.String(); state == "signal: interrupt" {

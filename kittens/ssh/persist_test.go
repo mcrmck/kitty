@@ -40,7 +40,7 @@ func TestConnectionLost(t *testing.T) {
 	}
 }
 
-func TestWindowExists(t *testing.T) {
+func TestWindowStatus(t *testing.T) {
 	probe_for = 2 * time.Second
 	defer func() { probe_for = time.Minute }()
 	dir := t.TempDir()
@@ -51,19 +51,20 @@ func TestWindowExists(t *testing.T) {
 		}
 		return []string{p}
 	}
-	if !window_exists(fake("exit 0"), "u") {
-		t.Fatal("the status command succeeded")
+	for script, want := range map[string]window_state{
+		"echo running": window_running, "echo exited 7": window_exited, "exit 1": window_unknown, "exit 255": window_unreachable,
+	} {
+		if state, status := window_status(fake(script), "u"); state != want || (state == window_exited && status != 7) {
+			t.Fatalf("%s: %v %d", script, state, status)
+		}
 	}
-	if window_exists(fake("exit 1"), "u") {
-		t.Fatal("the status command failed")
-	}
-	// ssh fails until the host is back
+	// the host comes back
 	marker := dir + "/tries"
-	if !window_exists(fake(`echo x >> `+marker+`; [ $(wc -l < `+marker+`) -ge 2 ] || exit 255`), "u") {
-		t.Fatal("the host came back")
+	if state, _ := wait_for_window_status(fake(`echo x >> `+marker+`; [ $(wc -l < `+marker+`) -ge 2 ] || exit 255; echo running`), "u"); state != window_running {
+		t.Fatalf("the host came back: %v", state)
 	}
 	start := time.Now()
-	if window_exists(fake("exit 255"), "u") || time.Since(start) < probe_for {
+	if state, _ := wait_for_window_status(fake("exit 255"), "u"); state != window_unreachable || time.Since(start) < probe_for {
 		t.Fatal("a host that never comes back")
 	}
 }
