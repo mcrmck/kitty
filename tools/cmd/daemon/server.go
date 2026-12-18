@@ -724,6 +724,12 @@ func (d *daemon) handle(conn net.Conn) {
 	}
 	c := &client{conn: conn}
 	reply := func(r response) { _ = c.send(frame_request, must_json(r)) }
+	if req.Version != protocol_version {
+		reply(response{Error: fmt.Sprintf(
+			"The daemon of the domain %q uses version %d of the protocol and this kitten version %d, end the programs in its windows to replace it",
+			d.domain, protocol_version, req.Version)})
+		return
+	}
 	var w *window
 	switch req.Cmd {
 	case "list":
@@ -767,8 +773,25 @@ func (d *daemon) handle(conn net.Conn) {
 		reply(response{Error: "Unknown command: " + req.Cmd})
 		return
 	}
-	reply(response{Window: w.id})
-	if !w.run_in_loop(func() { w.attach(c, req.Size, req.Terminal) }) {
+	attached_elsewhere := false
+	// a client that just closed its connection, such as a kitty that is
+	// restarted, is detached by read_client() a moment later
+	for i := 0; i == 0 || attached_elsewhere && i < 10; i++ {
+		if i > 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !w.run_in_loop(func() {
+			if attached_elsewhere = w.client != nil && !req.TakeOver; !attached_elsewhere {
+				reply(response{Window: w.id})
+				w.attach(c, req.Size, req.Terminal)
+			}
+		}) {
+			reply(response{Error: window_desc(&req)})
+			return
+		}
+	}
+	if attached_elsewhere {
+		reply(response{Error: "The window is attached in another terminal, use --take-over to detach it from there"})
 		return
 	}
 	keep = true
@@ -819,48 +842,59 @@ func (d *daemon) read_client(c *client, w *window) {
 	}
 }
 
-func serve(domain string, scrollback uint, started chan<- error) (err error) {
+func serve(domain, listen_on string, scrollback uint, started chan<- error) (err error) {
 	ready := false
 	defer func() {
 		if started != nil && !ready {
 			started <- err
 		}
 	}()
-	path, err := socket_path(domain)
+	network, path, err := daemon_address(domain, listen_on)
 	if err != nil {
 		return err
 	}
-	// The lock is held while the daemon runs, so that of daemons started at
-	// the same time only one removes a socket left behind and listens
-	lock, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = lock.Close() }()
-	for i := 0; ; i++ {
-		if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err == nil {
-			break
-		}
-		if !errors.Is(err, unix.EWOULDBLOCK) {
+	// binding to an abstract socket in use fails, nothing to remove first
+	if abstract := strings.HasPrefix(path, "@"); !abstract {
+		// The lock is held while the daemon runs, so that of daemons started at
+		// the same time only one removes a socket left behind and listens
+		lock, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+		if err != nil {
 			return err
 		}
-		// a daemon that is exiting holds the lock for a moment after it
-		// stopped listening
-		if conn, derr := net.Dial("unix", path); derr == nil || i > 100 {
-			if derr == nil {
-				_ = conn.Close()
+		defer func() { _ = lock.Close() }()
+		for i := 0; ; i++ {
+			if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err == nil {
+				break
 			}
+			if !errors.Is(err, unix.EWOULDBLOCK) {
+				return err
+			}
+			// a daemon that is exiting holds the lock for a moment after it
+			// stopped listening
+			if conn, derr := net.Dial(network, path); derr == nil || i > 100 {
+				if derr == nil {
+					_ = conn.Close()
+				}
+				return fmt.Errorf("A daemon for the domain %q is already running", domain)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		_ = os.Remove(path)
+		defer func() { _ = os.Remove(path) }()
+	}
+	l, err := net.Listen(network, path)
+	if err != nil {
+		if errors.Is(err, unix.EADDRINUSE) {
 			return fmt.Errorf("A daemon for the domain %q is already running", domain)
 		}
-		time.Sleep(20 * time.Millisecond)
+		return err
 	}
-	_ = os.Remove(path)
-	l, err := net.Listen("unix", path)
+	log_dir, err := socket_dir()
 	if err != nil {
 		return err
 	}
 	d := &daemon{domain: domain, scrollback: scrollback, sessions: map[string]*session{}, listener: l, empty: make(chan struct{})}
-	if lf, lerr := os.OpenFile(filepath.Join(filepath.Dir(path), domain+".log"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); lerr == nil {
+	if lf, lerr := os.OpenFile(filepath.Join(log_dir, domain+".log"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); lerr == nil {
 		defer func() { _ = lf.Close() }()
 		d.logger = log.New(lf, "", log.LstdFlags)
 	}
@@ -876,7 +910,6 @@ func serve(domain string, scrollback uint, started chan<- error) (err error) {
 		if err != nil {
 			select {
 			case <-d.empty:
-				_ = os.Remove(path)
 				return nil
 			default:
 			}

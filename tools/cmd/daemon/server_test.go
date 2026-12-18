@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -51,12 +52,12 @@ func start_daemon(t *testing.T) (dial func() net.Conn) {
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	t.Setenv("XDG_RUNTIME_DIR", dir)
 	started, served := make(chan error, 1), make(chan error, 1)
-	go func() { served <- serve("test", 100, started) }()
+	go func() { served <- serve("test", "", 100, started) }()
 	if err := <-started; err != nil {
 		t.Fatal(err)
 	}
 	dial = func() net.Conn {
-		conn, err := connect("test", false)
+		conn, err := connect("test", "", false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -65,7 +66,7 @@ func start_daemon(t *testing.T) (dial func() net.Conn) {
 	}
 	t.Cleanup(func() {
 		// the programs that are still running
-		if conn, err := connect("test", false); err == nil {
+		if conn, err := connect("test", "", false); err == nil {
 			_, _ = request_response(conn, request{Cmd: "kill", Session: "s", Name: "w"})
 			_ = conn.Close()
 		}
@@ -218,10 +219,10 @@ func TestDaemonShortLived(t *testing.T) {
 			var conn net.Conn
 			var resp response
 			for range 200 {
-				c, err := connect("short", false)
+				c, err := connect("short", "", false)
 				if err != nil {
 					started := make(chan error, 1)
-					go func() { _ = serve("short", 100, started) }()
+					go func() { _ = serve("short", "", 100, started) }()
 					_ = <-started // another one may have won the race to start
 					continue
 				}
@@ -315,5 +316,65 @@ func TestDaemonCellSize(t *testing.T) {
 		}
 		read_until(t, conn, "X=4,Y=9,c=0,r=0,")
 		_ = conn.Close()
+	}
+}
+
+// Attaching to a window attached in another terminal is refused unless taking
+// it over, a client that closed its connection does not count
+func TestDaemonTakeOver(t *testing.T) {
+	dial := start_daemon(t)
+	first := dial()
+	run_in_window(t, first, `echo started; exec sleep 60`)
+	read_until(t, first, "started")
+	req := request{Cmd: "attach", Session: "s", Name: "w", Size: win_size{Columns: 20, Lines: 5}}
+	conn := dial()
+	if _, err := request_response(conn, req); err == nil || !strings.Contains(err.Error(), "--take-over") {
+		t.Fatalf("attaching to an attached window: %v", err)
+	}
+	_ = conn.Close()
+	req.TakeOver = true
+	second := dial()
+	if _, err := request_response(second, req); err != nil {
+		t.Fatal(err)
+	}
+	read_until(t, second, "started")
+	for {
+		kind, _, err := read_frame(first, nil)
+		if err != nil {
+			t.Fatalf("the first client was not told it was detached: %s", err)
+		}
+		if kind == frame_detached {
+			break
+		}
+	}
+	_ = second.Close()
+	conn = dial()
+	attach_to(t, conn)
+	read_until(t, conn, "started")
+}
+
+// A client with another version of the protocol is refused
+func TestDaemonVersion(t *testing.T) {
+	dial := start_daemon(t)
+	// a daemon ends only once it had windows
+	run_in_window(t, dial(), `exec sleep 60`)
+	conn := dial()
+	if err := write_json_frame(conn, frame_request, request{Version: protocol_version + 1, Cmd: "list"}); err != nil {
+		t.Fatal(err)
+	}
+	_, payload, err := read_frame(conn, nil)
+	if err != nil || !bytes.Contains(payload, []byte("version")) {
+		t.Fatalf("reply to another version: %q %v", payload, err)
+	}
+}
+
+func TestDaemonAddress(t *testing.T) {
+	for spec, want := range map[string]string{"unix:/x/y": "/x/y", "unix:rel": filepath.Join(os.TempDir(), "rel")} {
+		if network, addr, err := daemon_address("d", spec); err != nil || network != "unix" || addr != want {
+			t.Fatalf("%s: %s %s %v", spec, network, addr, err)
+		}
+	}
+	if _, _, err := daemon_address("d", "tcp:localhost:1234"); err == nil {
+		t.Fatal("tcp was accepted")
 	}
 }

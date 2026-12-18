@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/kovidgoyal/kitty/tools/utils"
 )
 
 var _ = fmt.Print
@@ -36,7 +38,12 @@ const (
 // Frames larger than this are refused
 const max_frame_size = 64 * 1024 * 1024
 
+// The version of the protocol, a daemon refuses the requests of clients with
+// another version, as it keeps running while kitty is updated
+const protocol_version = 1
+
 type request struct {
+	Version int    `json:"version"`
 	Cmd     string `json:"cmd"`
 	Session string `json:"session,omitempty"`
 	Window  int    `json:"window,omitempty"`
@@ -46,6 +53,8 @@ type request struct {
 	Cwd  string   `json:"cwd,omitempty"`
 	Env  []string `json:"env,omitempty"`
 	Size win_size `json:"size"`
+	// Attach even if the window is attached in another terminal, which is detached
+	TakeOver bool `json:"take_over,omitempty"`
 	// The colors of the terminal of the client and its replies to the
 	// queries the daemon answers for it while no client is attached, see
 	// query_terminal()
@@ -176,4 +185,23 @@ func socket_path(domain string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(dir, domain+".sock"), nil
+}
+
+// The network and address of the daemon of the domain, from an address like
+// those of listen_on, or the socket of the domain in socket_dir() if it is empty
+func daemon_address(domain, spec string) (network, addr string, err error) {
+	if spec == "" {
+		addr, err = socket_path(domain)
+		return "unix", addr, err
+	}
+	if network, addr, err = utils.ParseSocketAddress(os.ExpandEnv(spec)); err != nil {
+		return
+	}
+	if network != "unix" {
+		return "", "", fmt.Errorf("Only unix sockets are supported, as the daemon has no authentication or encryption for the others, not: %s", spec)
+	}
+	if !strings.HasPrefix(addr, "@") && !filepath.IsAbs(addr) {
+		addr = filepath.Join(os.TempDir(), addr)
+	}
+	return
 }
