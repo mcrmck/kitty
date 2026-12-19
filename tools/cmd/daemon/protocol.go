@@ -61,6 +61,9 @@ type request struct {
 	Size win_size `json:"size"`
 	// Attach even if the window is attached in another terminal, which is detached
 	TakeOver bool `json:"take_over,omitempty"`
+	// For run: if the window with the uid exited, forget its exit status and
+	// run the program again, as kitty does when restoring a session
+	Rerun bool `json:"rerun,omitempty"`
 	// The colors of the terminal of the client and its replies to the
 	// queries the daemon answers for it while no client is attached, see
 	// query_terminal()

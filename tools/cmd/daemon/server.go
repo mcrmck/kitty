@@ -876,6 +876,11 @@ func (d *daemon) handle(conn net.Conn) {
 			return
 		}
 	}
+	if req.Uid != "" && req.Cmd == "run" && req.Rerun {
+		// this connection is counted in handling, so the daemon does not exit
+		// when this was all it had left
+		d.forget_exited(req.Uid)
+	}
 	if req.Uid != "" && (req.Cmd == "run" || req.Cmd == "attach" || req.Cmd == "kill") {
 		if status, found := d.exited_status(req.Uid); found {
 			reply(response{Uid: req.Uid})

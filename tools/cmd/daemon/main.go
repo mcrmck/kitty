@@ -34,6 +34,7 @@ type options struct {
 	Name       string
 	Uid        string
 	TakeOver   bool
+	Rerun      bool
 	Scrollback int
 }
 
@@ -41,7 +42,7 @@ type options struct {
 type domain_options struct{ Domain, To string }
 type run_options struct {
 	Domain, To, Session, Name, Uid string
-	TakeOver                       bool
+	TakeOver, Rerun                bool
 }
 type attach_options struct {
 	Domain, To, Uid string
@@ -320,21 +321,29 @@ func session_file(opts *options, name string) (err error) {
 			}
 			title := strings.Join(strings.Fields(w.Title), " ")
 			fmt.Printf("new_tab %s\n", session_value(title))
-			args := []string{exe, "daemon"}
-			// the windows of the session are wanted in this kitty, even when attached elsewhere
-			common := []string{"--domain", opts.Domain, "--take-over"}
-			if opts.To != "" {
-				common = append(common, "--to", opts.To)
-			}
-			if w.Name != "" {
-				// running the program again if it exited, the session file keeps working
-				args = append(append(append(args, "run"), common...), "--session", name, "--name", w.Name, "--")
-				args = append(args, w.Argv...)
-			} else {
-				// not its number, which a new daemon uses again for another window
-				args = append(append(append(args, "attach"), common...), "--uid", w.Uid)
-			}
 			line := "launch --cwd " + session_arg(w.Cwd)
+			var args []string
+			if opts.To == "" {
+				// kitty runs the window in the domain, see launch --domain
+				line += " --domain " + session_arg(opts.Domain) + " --domain-uid " + session_arg(w.Uid)
+				if w.Name != "" {
+					// run again if it exited, the argv is as given to run, the
+					// argv of windows kitty created has kitty's wrappers
+					args = append([]string{"--"}, w.Argv...)
+				}
+			} else {
+				args = []string{exe, "daemon"}
+				// the windows of the session are wanted in this kitty, even when attached elsewhere
+				common := []string{"--domain", opts.Domain, "--take-over", "--to", opts.To}
+				if w.Name != "" {
+					// running the program again if it exited, the session file keeps working
+					args = append(append(append(args, "run"), common...), "--session", name, "--name", w.Name, "--")
+					args = append(args, w.Argv...)
+				} else {
+					// not its number, which a new daemon uses again for another window
+					args = append(append(append(args, "attach"), common...), "--uid", w.Uid)
+				}
+			}
 			for _, a := range args {
 				line += " " + session_arg(a)
 			}
@@ -380,7 +389,7 @@ func EntryPoint(root *cli.Command) {
 		case "run":
 			var o run_options
 			err = cmd.GetOptionValues(&o)
-			opts.Domain, opts.To, opts.Session, opts.Name, opts.Uid, opts.TakeOver = o.Domain, o.To, o.Session, o.Name, o.Uid, o.TakeOver
+			opts.Domain, opts.To, opts.Session, opts.Name, opts.Uid, opts.TakeOver, opts.Rerun = o.Domain, o.To, o.Session, o.Name, o.Uid, o.TakeOver, o.Rerun
 		case "attach":
 			var o attach_options
 			err = cmd.GetOptionValues(&o)
@@ -412,13 +421,17 @@ func EntryPoint(root *cli.Command) {
 				return 1, err
 			}
 			cwd, _ := os.Getwd()
-			return attach(&opts, request{Cmd: "run", Session: opts.Session, Name: opts.Name, Uid: opts.Uid, Argv: args, Cwd: cwd, Env: os.Environ()})
+			if opts.Rerun && opts.Uid == "" {
+				return 1, errors.New("--rerun needs --uid")
+			}
+			return attach(&opts, request{Cmd: "run", Session: opts.Session, Name: opts.Name, Uid: opts.Uid, Argv: args, Cwd: cwd, Env: os.Environ(), Rerun: opts.Rerun})
 		},
 	})
 	add_domain(sc)
 	add_take_over(sc)
 	sc.Add(cli.OptionSpec{Name: "--session", Default: "main", Help: "The name of the session to run the program in"})
 	sc.Add(cli.OptionSpec{Name: "--uid", Help: "A uid for the window, unique among those of all sessions. If there is a window with the uid, attach to it rather than running the program, so running again after the connection to the daemon was lost does not run the program twice."})
+	sc.Add(cli.OptionSpec{Name: "--rerun", Type: "bool-set", Help: "If the window with the :option:`--uid` exited, run the program again rather than exiting with its exit status. Used by kitty to restore windows in a domain, see :option:`launch --domain`."})
 	sc.Add(cli.OptionSpec{Name: "--name", Help: "A name for the window. If the session has a window with the name, attach to it rather than running the program. Then a kitty session file that runs programs in named windows attaches to them again when they are still running."})
 	sc = parent.AddSubCommand(&cli.Command{
 		Name:             "attach",

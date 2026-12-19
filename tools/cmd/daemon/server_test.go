@@ -716,3 +716,49 @@ func TestDaemonNotRunning(t *testing.T) {
 		t.Fatalf("no daemon for the domain: %v", err)
 	}
 }
+
+func TestDaemonRerun(t *testing.T) {
+	dial := start_daemon(t)
+	run := request{Cmd: "run", Session: "s", Uid: "u-1", Size: win_size{Columns: 20, Lines: 5},
+		Argv: []string{"/bin/sh", "-c", `sleep 0.2; exit 3`}}
+	conn := dial()
+	if _, err := request_response(conn, run); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		conn = dial()
+		resp, err := request_response(conn, request{Cmd: "status", Uid: "u-1"})
+		_ = conn.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.Exited != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the window did not exit")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	run.Rerun = true
+	run.Argv = []string{"/bin/sh", "-c", `echo again; exec sleep 60`}
+	conn = dial()
+	resp, err := request_response(conn, run)
+	if err != nil || resp.Window == 0 {
+		t.Fatalf("rerun: %+v %v", resp, err)
+	}
+	read_until(t, conn, "again")
+	_ = conn.Close()
+	conn = dial()
+	if resp, err = request_response(conn, request{Cmd: "status", Uid: "u-1"}); err != nil || resp.Exited != nil || resp.Window == 0 {
+		t.Fatalf("status after rerun: %+v %v", resp, err)
+	}
+	_ = conn.Close()
+	conn = dial()
+	if _, err = request_response(conn, request{Cmd: "kill", Uid: "u-1"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+}
