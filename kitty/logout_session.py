@@ -426,7 +426,8 @@ def save_session_at_logout(boss: BossType) -> str:
         serialized_ids = {w.serialized_id for s in parse_session(session, get_options()) for t in s.tabs for w in t.windows}
         scrollback = {}
         for window in boss.all_windows:
-            if window.id in serialized_ids and (data := scrollback_for_restore(window.screen)):
+            # the daemon has the screen and scrollback of windows in a domain
+            if window.id in serialized_ids and not window.daemon and (data := scrollback_for_restore(window.screen)):
                 scrollback[window.id] = data
         path = save_snapshot(base, os.getpid(), session, scrollback, process_state, key_store)
         try:

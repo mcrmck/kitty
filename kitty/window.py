@@ -152,6 +152,7 @@ class ScrollAnimation:
 if TYPE_CHECKING:
     from kittens.tui.handler import OpenUrlHandler
 
+    from .daemon import DaemonWindow
     from .fast_data_types import MousePosition
     from .file_transmission import FileTransmission
     from .notifications import OnlyWhen
@@ -1250,6 +1251,11 @@ class Window:
     @property
     def at_prompt(self) -> bool:
         return self.screen.cursor_at_prompt()
+
+    @property
+    def daemon(self) -> 'DaemonWindow | None':
+        "The window of the daemon the program runs in, see launch --domain"
+        return self.child.daemon
 
     @property
     def has_running_program(self) -> bool:
@@ -2726,6 +2732,10 @@ class Window:
             close_event = {'reason': 'window', 'cause': 'closed', 'confirmed': self.close_confirmed}
         self.call_watchers(self.watchers.on_close, dict(close_event))
         self.destroyed = True
+        if (d := self.child.daemon) and close_event['reason'] == 'window' and close_event['cause'] == 'closed':
+            # Closing the window ends the program, as for any window. When
+            # kitty quits or its OS window is closed it keeps running.
+            d.kill()
         abort_active_streams_from(window_id=self.id)
         if self.clear_progress_timer:
             remove_timer(self.clear_progress_timer)
@@ -2993,6 +3003,7 @@ class Window:
             'in_alternate_screen': self.screen.is_using_alternate_linebuf(),
             'neighbors': neighbors_map,
             'session_name': self.created_in_session_name,
+            'domain': self.child.daemon.domain if self.child.daemon else '',
             'needs_attention': self.needs_attention,
             'has_activity_since_last_focus': self.has_activity_since_last_focus,
             'program_status': self.program_status.as_list(),
@@ -3035,7 +3046,9 @@ class Window:
             if is_ssh_kitten_cmdline(cmd) and self.at_prompt and self.screen.last_reported_cwd:
                 set_cwd_in_cmdline(path_from_osc7_url(self.screen.last_reported_cwd), cmd)
             return SerializedChild(cmd=tuple(cmd))
-        if not ser_opts.use_foreground_process:
+        if not ser_opts.use_foreground_process or self.child.daemon:
+            # the foreground process of a window in a domain is the client,
+            # restoring attaches to the window of the daemon, see as_launch_command()
             return SerializedChild()
         if kssh_cmdline := self.ssh_kitten_cmdline():
             remove_env_var_from_cmdline('KITTY_SI_RUN_COMMAND_AT_STARTUP', kssh_cmdline)
@@ -3118,6 +3131,9 @@ class Window:
             if self.creation_spec.hold:
                 ans.append('--hold')
         ans.extend(f'--var={k}={v}' for k, v in self.user_vars.items())
+        if d := self.child.daemon:
+            # attaches to the window of the daemon, or runs the command again if it exited
+            ans.extend((f'--domain={d.domain}', f'--domain-uid={d.uid}'))
         ans.extend(self.padding.as_launch_args())
         ans.extend(self.margin.as_launch_args('margin'))
         if self.override_title:

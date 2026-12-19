@@ -15,6 +15,7 @@ from .cli import parse_args
 from .cli_stub import LaunchCLIOptions
 from .clipboard import set_clipboard_string, set_primary_selection
 from .constants import is_wayland
+from .daemon import DaemonWindow
 from .fast_data_types import (
     COLOR_LAYER_WINDOW,
     add_timer,
@@ -420,6 +421,29 @@ Adding a newly created window to a session is purely temporary, it does not chan
 session file, for that you have to resave the session. Note that using this flag in a launch
 command within a session file has no effect as the window is always added to the
 session belonging to that file.
+
+
+--domain
+Run the program in a pty of the daemon of the specified domain, rather than in
+the pty of the window, so that it keeps running when kitty quits or crashes. The
+window runs :code:`kitten daemon run`, which attaches to the program. Closing
+the window ends the program, quitting kitty or closing its OS window does not,
+the windows are attached to again when restoring a session saved with
+:ac:`save_as_session` or at logout. Use :code:`.` to use the domain of the
+:option:`source window <launch --source-window>`, if any. By default, the window
+is in the domain of the :option:`source window <launch --source-window>` when
+:option:`launch --cwd` is set to use the working directory from that window and
+the window is a :code:`window`, :code:`tab` or :code:`os-window`, otherwise it
+is in no domain. To force no domain, use the value :code:`!`.
+
+
+--domain-uid
+The uid of the window in the daemon of the :option:`launch --domain`. If the
+daemon has a window with the uid, the new window attaches to it, taking it over
+from any terminal it is attached in, otherwise the program is run in a new
+window with the uid, also if the window with the uid exited. Used by saved
+sessions to attach to the windows of the daemon again. By default, a new random
+uid.
 
 
 --env
@@ -891,6 +915,26 @@ class LaunchKwds(TypedDict):
     bias: float | None
     hold_after_ssh: bool
     expand_cwd: bool
+    daemon: DaemonWindow | None
+
+
+def daemon_window_for_launch(opts: LaunchCLIOptions, source_window: Window | None, cwd_from_source: bool, kitty_session_name: str) -> DaemonWindow | None:
+    # The window of the daemon to run the program in, see launch --domain
+    source = source_window.child.daemon if source_window else None
+    domain = opts.domain or ''
+    match domain:
+        case '.':
+            domain = source.domain if source else ''
+        case '!':
+            domain = ''
+        case '':
+            if source and cwd_from_source and opts.type in ('window', 'tab', 'os-window'):
+                domain = source.domain
+    if not domain:
+        if opts.domain_uid:
+            raise ValueError('--domain-uid needs --domain')
+        return None
+    return DaemonWindow.new(domain, opts.domain_uid or '', kitty_session_name)
 
 
 def apply_colors(window: Window, spec: Sequence[str]) -> None:
@@ -1091,6 +1135,7 @@ def _launch(
         'bias': None,
         'hold_after_ssh': False,
         'expand_cwd': expand_cwd,
+        'daemon': None,
     }
     spacing = {}
     if opts.spacing:
@@ -1147,7 +1192,9 @@ def _launch(
 
     cmd = args or None
     if opts.copy_cmdline and source_child:
-        cmd = source_child.foreground_cmdline
+        # the foreground process of a window in a domain is the client of the
+        # daemon, see launch --domain
+        cmd = list(source_child.argv) if source_child.daemon else source_child.foreground_cmdline
     active = boss.active_window
     # Checked before creating the new window, as a new OS window can take the focus
     kitty_was_focused = current_focused_os_window_id() > 0
@@ -1236,6 +1283,10 @@ def _launch(
             case '':
                 if kw['cwd_from'] is not None and source_window:
                     add_to_session = source_window.effective_session_name
+        kw['daemon'] = daemon_window_for_launch(opts, source_window, kw['cwd_from'] is not None, add_to_session)
+        if kw['daemon'] is not None:
+            # the daemon has the screen and scrollback, see WriteState()
+            restored_scrollback = b''
         kw['hold'] = opts.hold
         dock_owner: WindowGroup | None = None
         if opts.type in dock_launch_types:
@@ -1824,6 +1875,9 @@ def clone_and_launch(msg: str, window: Window) -> None:
     c.opts.copy_env = False
     if c.opts.type in non_window_launch_types:
         c.opts.type = 'window'
+    if (d := window.child.daemon) and not c.opts.domain:
+        # the clone runs in the domain of the window it was cloned from
+        c.opts.domain = d.domain
     env_to_serialize = c.env or {}
     if env_to_serialize.get('PATH') and env_to_serialize.get('VIRTUAL_ENV'):
         # only pass VIRTUAL_ENV if it is currently active

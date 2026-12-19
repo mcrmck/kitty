@@ -19,6 +19,7 @@ from .borders import Border, Borders
 from .child import Child, process_data_cache
 from .cli_stub import CLIOptions, SaveAsSessionOptions
 from .constants import appname, is_wayland
+from .daemon import DaemonWindow
 from .fast_data_types import (
     BOTTOM_EDGE,
     GLFW_MOUSE_BUTTON_LEFT,
@@ -1251,6 +1252,7 @@ class Tab:  # {{{
         startup_command_via_shell_integration: Sequence[str] | str = (),
         launch_request: LaunchRequest | None = None,
         expand_cwd: bool = True,
+        daemon: DaemonWindow | None = None,
     ) -> Child:
         check_for_suitability = True
         if cmd is None:
@@ -1316,6 +1318,7 @@ class Tab:  # {{{
             startup_command_via_shell_integration=startup_command_via_shell_integration,
             launch_request=launch_request,
             expand_cwd=expand_cwd,
+            daemon=daemon,
         )
         ans.fork()
         return ans
@@ -1388,6 +1391,7 @@ class Tab:  # {{{
         launch_request: LaunchRequest | None = None,
         expand_cwd: bool = True,
         floating: FloatSpec | None = None,
+        daemon: DaemonWindow | None = None,
     ) -> Window:
         """
         Create a new window. When dock is specified, the window is docked to
@@ -1438,6 +1442,7 @@ class Tab:  # {{{
             startup_command_via_shell_integration=startup_command_via_shell_integration,
             launch_request=launch_request,
             expand_cwd=expand_cwd,
+            daemon=daemon,
         )
         window = Window(
             self,

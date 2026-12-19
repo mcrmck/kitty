@@ -289,6 +289,7 @@ class TestSessions(BaseTest):
                 cwd_for_serialization=lambda serialized: str(path),
                 last_focused_at=0,
                 creation_spec=creation_spec,
+                child=SimpleNamespace(daemon=None),
                 actions_on_close=(),
                 actions_on_focus_change=(),
                 actions_on_removal=(),
@@ -361,6 +362,7 @@ class TestSessions(BaseTest):
             os_window_id=0,
             tab_id=0,
             creation_spec=WindowCreationSpec(hold=True, hold_after_ssh=True),
+            child=SimpleNamespace(daemon=None),
             actions_on_close=(),
             actions_on_focus_change=(),
             actions_on_removal=(),
@@ -393,6 +395,83 @@ class TestSessions(BaseTest):
         self.assertTrue(tab.new_window.call_args.kwargs['hold_after_ssh'])
         with self.assertRaisesRegex(ValueError, '--hold-after-ssh can only be supplied'):
             load(['launch', '--cwd=/tmp', '--hold-after-ssh', '/bin/true'])
+
+    def test_saved_session_domain(self) -> None:
+        from kitty.daemon import DaemonWindow, session_for_daemon
+        from kitty.launch import LaunchSpec, launch
+        from kitty.session import default_save_as_session_opts, session_launch_line
+        from kitty.window import EdgeWidths, SerializedChild, Window, WindowCreationSpec
+
+        opts = self.set_options()
+        dw = DaemonWindow.new('work', '', 'my session')
+        self.ae((dw.domain, dw.session, dw.restore), ('work', 'my_session', False))
+        self.assertTrue(dw.uid)
+        window = SimpleNamespace(
+            id=1,
+            os_window_id=0,
+            tab_id=0,
+            creation_spec=WindowCreationSpec(),
+            child=SimpleNamespace(daemon=dw),
+            actions_on_close=(),
+            actions_on_focus_change=(),
+            actions_on_removal=(),
+            allow_remote_control=False,
+            remote_control_passwords=None,
+            user_vars={},
+            override_title='',
+            padding=EdgeWidths(),
+            margin=EdgeWidths(),
+        )
+        self.ae(Window.serialized_child(cast(Window, window), default_save_as_session_opts()), SerializedChild())
+        source = SimpleNamespace(id=7, child=SimpleNamespace(daemon=dw), effective_session_name='my session')
+        boss = SimpleNamespace(active_window_for_cwd=source, active_window=None)
+        child_window = SimpleNamespace(creation_spec=None)
+        tab = SimpleNamespace(active_window=None, new_window=Mock(return_value=child_window))
+
+        def load(args: list[str]) -> DaemonWindow | None:
+            (s,) = parse_session('cd /tmp\n' + session_launch_line(args), opts)
+            spec = cast(LaunchSpec, s.tabs[0].windows[0].launch_spec)
+            tab.new_window.reset_mock()
+            launch(boss, spec.opts, spec.args, target_tab=tab, force_target_tab=True, restored_scrollback=b'saved')
+            kw = tab.new_window.call_args.kwargs
+            if kw['daemon'] is not None:
+                # the daemon has the scrollback
+                self.ae(kw['restored_scrollback'], b'')
+            return cast(DaemonWindow | None, kw['daemon'])
+
+        saved = Window.as_launch_command(cast(Window, window), default_save_as_session_opts(), '/var/tmp', serialized=SerializedChild())
+        self.assertIn('--domain=work', saved)
+        self.assertIn(f'--domain-uid={dw.uid}', saved)
+        # restoring attaches to the window, or runs it again
+        self.ae(load(saved), DaemonWindow('work', dw.uid, 'main', True))
+        self.ae(load([*saved[:2], '--add-to-session=42', *saved[2:]]), DaemonWindow('work', dw.uid, 's42', True))
+        self.ae(DaemonWindow('work', 'u-1', 'main', True).wrap(['vim'])[2:], ['run', '--domain=work', '--session=main', '--uid=u-1', '--take-over', '--rerun', '--', 'vim'])
+        self.ae(dw.wrap([])[-2:], [f'--uid={dw.uid}', '--'])
+        # the domain of the source window
+        for args, inherits in (
+            (['launch', '--cwd=current'], True),
+            (['launch', '--cwd=current', '--type=tab'], True),
+            (['launch', '--cwd=current', '--type=overlay'], False),
+            (['launch', '--cwd=current', '--domain=!'], False),
+            (['launch'], False),
+            (['launch', '--domain=.'], True),
+            (['launch', '--domain=.', '--type=overlay'], True),
+        ):
+            with self.subTest(args=args):
+                d = load(args)
+                if inherits:
+                    assert d is not None
+                    self.ae((d.domain, d.restore), ('work', False))
+                    self.assertNotEqual(d.uid, dw.uid)
+                else:
+                    self.assertIsNone(d)
+        d = load(['launch', '--domain=other'])
+        assert d is not None
+        self.ae(d.domain, 'other')
+        for bad in (['launch', '--domain-uid=x'], ['launch', '--domain=a/b'], ['launch', '--domain=123'], ['launch', '--domain=a', '--domain-uid=a.b']):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                load(bad)
+        self.ae((session_for_daemon(''), session_for_daemon('a b/c'), session_for_daemon('x' * 70)), ('main', 'a_b_c', 'x' * 64))
 
     def test_session_cwd_resolution(self) -> None:
         from kitty.child import Child
@@ -483,6 +562,7 @@ class TestSessions(BaseTest):
                 current_cwd=root_cwd if has_root_cwd else None,
                 cmdline_of_pid=lambda pid: ['/bin/sleep', '600'],
                 get_foreground_cwd=lambda oldest=False: root_cwd if root_in_fg else fg_cwd,
+                daemon=None,
             )
             w = SimpleNamespace(
                 id=1,

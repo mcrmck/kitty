@@ -37,6 +37,8 @@ class Launch(RemoteCommand):
     window_title/str: Title for the new window
     cwd/str: Working directory for the new window
     add_to_session/str: Session name to add created window/tab to
+    domain/str: The domain of the daemon to run the program in
+    domain_uid/str: The uid of the window in the daemon of the domain, to attach to it
     env/list.str: List of environment variables of the form NAME=VALUE
     var/list.str: List of user variables of the form NAME=VALUE
     os_panel/list.str: List of panel settings

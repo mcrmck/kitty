@@ -18,6 +18,7 @@ from .types import run_once
 from .utils import cmdline_for_hold, is_same_executable, log_error, resolved_shell, which
 
 if TYPE_CHECKING:
+    from .daemon import DaemonWindow
     from .launch_wrapper import LaunchRequest
     from .window import CwdRequest
 
@@ -473,8 +474,11 @@ class Child:
         startup_command_via_shell_integration: Sequence[str] | str = (),
         launch_request: Optional['LaunchRequest'] = None,
         expand_cwd: bool = True,
+        daemon: Optional['DaemonWindow'] = None,
     ):
         self.is_clone_launch = is_clone_launch
+        # The window of the daemon the program runs in, see launch --domain
+        self.daemon = daemon
         self.launch_request = launch_request
         self.id = next(child_counter)
         # Used to cache the root pid, see root_pid
@@ -715,6 +719,12 @@ class Child:
         self.final_env.pop(PROCESS_EXIT_TOKEN_FD_ENV_VAR, None)
         env_items = [f'{k}={v}' for k, v in self.final_env.items()]
         env_with_pid: str | None = None
+        if self.daemon is not None:
+            # The program, with the wrappers above, runs in a pty of the daemon,
+            # kitty runs the client that attaches to it. The client is not one
+            # of kitty_wrappers, it runs nothing, so it is the root process.
+            argv = self.daemon.wrap(argv)
+            final_exe = argv[0]
         if hold:
             hold_argv = cmdline_for_hold()
             argv = hold_argv + argv
