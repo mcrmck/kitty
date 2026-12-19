@@ -476,8 +476,9 @@ func TestDaemonUid(t *testing.T) {
 func TestDaemonExitedWhileDetached(t *testing.T) {
 	expire_quickly(t, 300*time.Millisecond)
 	dial := start_daemon(t)
+	// as the client of the ssh kitten, see persist_args()
 	run := request{Cmd: "run", Session: "s", Uid: "u-1", Size: win_size{Columns: 20, Lines: 5},
-		Argv: []string{"/bin/sh", "-c", `read x; exit 3`}}
+		Argv: []string{"/bin/sh", "-c", `read x; exit 3`}, KeepExitStatus: true}
 	conn := dial()
 	if _, err := request_response(conn, run); err != nil {
 		t.Fatal(err)
@@ -626,9 +627,54 @@ func TestDaemonExitAcknowledged(t *testing.T) {
 	_ = write_frame(conn, frame_exit, nil)
 	_ = conn.Close()
 
-	// acknowledged by the attached client, it is kept only for a while
-	run.Uid = "u-3"
+	// acknowledged by the attached client, it is dropped, or kept for a
+	// while if the client asked for it
+	for _, keep := range []bool{false, true} {
+		run.Uid, run.KeepExitStatus = "u-3", keep
+		exit_acknowledged(t, dial, run)
+		c := dial()
+		_, err := request_response(c, request{Cmd: "status", Uid: "u-3"})
+		_ = c.Close()
+		if (err == nil) != keep {
+			t.Fatalf("keep: %v, status after acknowledging: %v", keep, err)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c := dial()
+		_, err := request_response(c, request{Cmd: "status", Uid: "u-3"})
+		_ = c.Close()
+		if err != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the kept exit status did not expire")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	run.KeepExitStatus = false
+
+	// an exit status nobody comes back for expires
+	keep_exited_for = 50 * time.Millisecond
+	run.Uid, run.Argv = "u-2", []string{"/bin/sh", "-c", "exit 2"}
 	conn = dial()
+	if _, err := request_response(conn, run); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	time.Sleep(time.Second)
+	conn = dial()
+	if _, err := request_response(conn, request{Cmd: "attach", Uid: "u-2"}); err == nil {
+		t.Fatal("the exit status did not expire")
+	}
+}
+
+// Run the program of the request, which exits on the first input, and
+// acknowledge its exit status
+func exit_acknowledged(t *testing.T, dial func() net.Conn, run request) {
+	t.Helper()
+	conn := dial()
+	defer func() { _ = conn.Close() }()
 	if _, err := request_response(conn, run); err != nil {
 		t.Fatal(err)
 	}
@@ -647,34 +693,8 @@ func TestDaemonExitAcknowledged(t *testing.T) {
 	if err := write_frame(conn, frame_exit, nil); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		c := dial()
-		_, err := request_response(c, request{Cmd: "attach", Uid: "u-3"})
-		_ = c.Close()
-		if err != nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the acknowledged exit status was kept")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	_ = conn.Close()
-
-	// an exit status nobody comes back for expires
-	keep_exited_for = 50 * time.Millisecond
-	run.Uid, run.Argv = "u-2", []string{"/bin/sh", "-c", "exit 2"}
-	conn = dial()
-	if _, err := request_response(conn, run); err != nil {
-		t.Fatal(err)
-	}
-	_ = conn.Close()
-	time.Sleep(time.Second)
-	conn = dial()
-	if _, err := request_response(conn, request{Cmd: "attach", Uid: "u-2"}); err == nil {
-		t.Fatal("the exit status did not expire")
-	}
+	// the daemon has handled the acknowledgement when it closes the connection
+	_, _, _ = read_frame(conn, nil)
 }
 
 func TestDaemonStatus(t *testing.T) {

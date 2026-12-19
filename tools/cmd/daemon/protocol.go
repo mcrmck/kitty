@@ -61,6 +61,11 @@ type request struct {
 	Size win_size `json:"size"`
 	// Attach even if the window is attached in another terminal, which is detached
 	TakeOver bool `json:"take_over,omitempty"`
+	// Keep the exit status of the window with the uid for a while after this
+	// client acknowledged it, rather than dropping it. For a client whose
+	// connection to the terminal can be lost before the terminal gets it, as
+	// over ssh, see keep_acknowledged_for.
+	KeepExitStatus bool `json:"keep_exit_status,omitempty"`
 	// For run: if the window with the uid exited, forget its exit status and
 	// run the program again, as kitty does when restoring a session
 	Rerun bool `json:"rerun,omitempty"`

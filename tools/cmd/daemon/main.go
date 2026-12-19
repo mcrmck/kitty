@@ -29,25 +29,26 @@ import (
 var _ = fmt.Print
 
 type options struct {
-	Domain     string
-	To         string
-	Session    string
-	Name       string
-	Uid        string
-	TakeOver   bool
-	Rerun      bool
-	Scrollback int
+	Domain         string
+	To             string
+	Session        string
+	Name           string
+	Uid            string
+	TakeOver       bool
+	Rerun          bool
+	KeepExitStatus bool
+	Scrollback     int
 }
 
 // The options of each command, GetOptionValues() wants a field for each option and only those
 type domain_options struct{ Domain, To string }
 type run_options struct {
-	Domain, To, Session, Name, Uid string
-	TakeOver, Rerun                bool
+	Domain, To, Session, Name, Uid  string
+	TakeOver, Rerun, KeepExitStatus bool
 }
 type attach_options struct {
-	Domain, To, Uid string
-	TakeOver        bool
+	Domain, To, Uid          string
+	TakeOver, KeepExitStatus bool
 }
 
 type kill_options struct {
@@ -175,7 +176,7 @@ func attach(opts *options, req request) (rc int, err error) {
 	// terminal is used for other things after
 	msg := ""
 	defer func() { _ = term.WriteAllString(reset_terminal + msg) }()
-	req.Size, req.TakeOver = term_size(term), opts.TakeOver
+	req.Size, req.TakeOver, req.KeepExitStatus = term_size(term), opts.TakeOver, opts.KeepExitStatus
 	var typed []byte
 	req.Terminal, typed = query_terminal(term)
 	req.Terminal.Kitty = kitty_vars()
@@ -427,6 +428,7 @@ func EntryPoint(root *cli.Command) {
 	}
 	add_take_over := func(sc *cli.Command) {
 		sc.Add(cli.OptionSpec{Name: "--take-over", Type: "bool-set", Help: "Attach even if the window is attached in another terminal, which is detached from it"})
+		sc.Add(cli.OptionSpec{Name: "--keep-exit-status", Type: "bool-set", Help: "Keep the exit status of the window with the uid for ten minutes after this client got it, for the :code:`status` command and for attaching again. For a client whose connection to the terminal can be lost before the terminal gets the exit status, as over ssh. Without it the exit status is dropped once the client has it."})
 	}
 	get := func(cmd *cli.Command) error {
 		var err error
@@ -434,11 +436,12 @@ func EntryPoint(root *cli.Command) {
 		case "run":
 			var o run_options
 			err = cmd.GetOptionValues(&o)
-			opts.Domain, opts.To, opts.Session, opts.Name, opts.Uid, opts.TakeOver, opts.Rerun = o.Domain, o.To, o.Session, o.Name, o.Uid, o.TakeOver, o.Rerun
+			opts.Domain, opts.To, opts.Session, opts.Name, opts.Uid = o.Domain, o.To, o.Session, o.Name, o.Uid
+			opts.TakeOver, opts.Rerun, opts.KeepExitStatus = o.TakeOver, o.Rerun, o.KeepExitStatus
 		case "attach":
 			var o attach_options
 			err = cmd.GetOptionValues(&o)
-			opts.Domain, opts.To, opts.Uid, opts.TakeOver = o.Domain, o.To, o.Uid, o.TakeOver
+			opts.Domain, opts.To, opts.Uid, opts.TakeOver, opts.KeepExitStatus = o.Domain, o.To, o.Uid, o.TakeOver, o.KeepExitStatus
 		case "kill":
 			var o kill_options
 			err = cmd.GetOptionValues(&o)

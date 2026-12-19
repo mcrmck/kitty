@@ -12,7 +12,7 @@ import (
 )
 
 func TestPersistArgs(t *testing.T) {
-	if got := persist_args("u", nil); !slices.Equal(got, []string{"kitten", "daemon", "run", "--session", "ssh", "--uid", "u", "--take-over", "--"}) {
+	if got := persist_args("u", nil); !slices.Equal(got, []string{"kitten", "daemon", "run", "--session", "ssh", "--uid", "u", "--take-over", "--keep-exit-status", "--"}) {
 		t.Fatalf("no remote command: %#v", got)
 	}
 	got := persist_args("u", []string{"cd x &&", "echo 'a b'"})

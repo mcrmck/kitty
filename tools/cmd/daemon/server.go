@@ -66,17 +66,17 @@ type exited_window struct {
 }
 
 // How long the exit status of a window is kept for a client that never comes
-// back, and after a client acknowledged it: the acknowledgement comes from the
-// client on the host, the connection to the terminal can be lost before it
-// gets there, as with ssh
+// back, and after a client that asked for it acknowledged it: over ssh the
+// acknowledgement comes from the client on the host, the connection to the
+// terminal can be lost before it gets there, see request.KeepExitStatus
 var keep_exited_for, keep_acknowledged_for = 7 * 24 * time.Hour, 10 * time.Minute
 
 // How often expired exit statuses are dropped
 var expire_every = time.Minute
 
 // Close empty if the daemon is done, called with mu held. The exit statuses
-// kept keep it running, so it ends up to keep_acknowledged_for after its last
-// window exited, rather than at once.
+// kept keep it running, so with clients over ssh it ends up to
+// keep_acknowledged_for after its last window exited, rather than at once.
 func (d *daemon) check_empty() {
 	if d.had_windows && !d.exiting && len(d.sessions) == 0 && len(d.exited) == 0 && d.handling == 0 {
 		d.exiting = true
@@ -126,6 +126,8 @@ type client struct {
 	// Whether the connection is left open after the last frame, for the
 	// client to acknowledge the exit of the program, see read_client()
 	wait_for_ack atomic.Bool
+	// See request.KeepExitStatus
+	keep_exit_status bool
 }
 
 // How long a client has to acknowledge the exit of the program
@@ -786,12 +788,17 @@ func (d *daemon) exited_status(uid string) (status int, found bool) {
 	return 0, false
 }
 
-// The client acknowledged the exit status of the window with the uid
-func (d *daemon) acknowledge_exited(uid string) {
+// The client acknowledged the exit status of the window with the uid. It is
+// dropped, or kept for keep_acknowledged_for if the client asked for it, see
+// request.KeepExitStatus.
+func (d *daemon) acknowledge_exited(uid string, keep bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if e := d.exited[uid]; e != nil {
-		if t := time.Now().Add(keep_acknowledged_for); t.Before(e.expires) {
+		if !keep {
+			delete(d.exited, uid)
+			d.check_empty()
+		} else if t := time.Now().Add(keep_acknowledged_for); t.Before(e.expires) {
 			e.expires = t
 		}
 	}
@@ -871,7 +878,7 @@ func (d *daemon) handle(conn net.Conn) {
 	if err = json.Unmarshal(payload, &req); err != nil {
 		return
 	}
-	c := &client{conn: conn}
+	c := &client{conn: conn, keep_exit_status: req.KeepExitStatus}
 	reply := func(r response) { _ = c.send(frame_request, must_json(r)) }
 	if req.Version != protocol_version {
 		reply(response{Error: fmt.Sprintf(
@@ -912,7 +919,7 @@ func (d *daemon) handle(conn net.Conn) {
 			if req.Cmd == "kill" {
 				d.forget_exited(req.Uid)
 			} else {
-				d.acknowledge_exited(req.Uid)
+				d.acknowledge_exited(req.Uid, req.KeepExitStatus)
 			}
 			return
 		}
@@ -1058,7 +1065,7 @@ func (d *daemon) read_client(c *client, w *window) {
 			}
 		case frame_exit:
 			if w.uid_given {
-				d.acknowledge_exited(w.uid)
+				d.acknowledge_exited(w.uid, c.keep_exit_status)
 			}
 			return
 		case frame_resize:
