@@ -42,9 +42,8 @@ type daemon struct {
 	sessions   map[string]*session
 	next_id    int
 	// Held while running a program in a named window, so that there is one window with a name
-	run_mu   sync.Mutex
-	listener net.Listener
-	logger   *log.Logger
+	run_mu sync.Mutex
+	logger *log.Logger
 	// Closed when the daemon has no windows left, after it had some, and no
 	// connection is being handled that could run one
 	empty chan struct{}
@@ -227,6 +226,8 @@ type window struct {
 	// client is attached, see screen_host
 	da1, color_scheme string
 	caps              terminal_caps
+	// The KITTY_ variables of the kitty of the attached client
+	kitty_env []string
 	// Functions run by the loop of the window, which owns its state
 	ops chan func()
 	// Bytes for the program
@@ -327,6 +328,16 @@ func (r reply_writer) Write(p []byte) (int, error) {
 // Run f in the loop of the window and wait for it, false if the loop has
 // ended. A client that holds up the loop for too long, by not reading what is
 // sent to it, is disconnected, so that another can take over the window.
+// Whether the loop of the window ended, after its program exited
+func (w *window) has_ended() bool {
+	select {
+	case <-w.done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (w *window) run_in_loop(f func()) bool {
 	finished := make(chan struct{})
 	op := func() { defer close(finished); f() }
@@ -387,12 +398,8 @@ func (d *daemon) new_window(sess_name string, req *request, before_start func(*w
 	d.mu.Unlock()
 	env := slices.DeleteFunc(slices.Clone(req.Env), func(x string) bool {
 		// these are those of the kitty that started the program, which it can outlive
-		for _, k := range []string{"KITTY_WINDOW_ID=", "KITTY_PID=", "KITTY_LISTEN_ON=", "KITTY_DAEMON_"} {
-			if strings.HasPrefix(x, k) {
-				return true
-			}
-		}
-		return false
+		k, _, _ := strings.Cut(x, "=")
+		return slices.Contains(kitty_var_names, k) || strings.HasPrefix(k, "KITTY_DAEMON_")
 	})
 	env = append(env, "KITTY_DAEMON_DOMAIN="+d.domain, "KITTY_DAEMON_SESSION="+sess_name, fmt.Sprintf("KITTY_DAEMON_WINDOW=%d", id))
 	exe, err := look_path(argv[0], env, req.Cwd)
@@ -603,6 +610,7 @@ func (w *window) attach(c *client, size win_size, term terminal_info) {
 	}
 	w.resize(size)
 	w.client = c
+	w.kitty_env = term.Kitty
 	w.current.Store(c)
 	c.attached.Store(true)
 	c.start_frames()
@@ -613,6 +621,7 @@ func (w *window) attach(c *client, size win_size, term terminal_info) {
 func (w *window) detach(c *client, at_once bool) {
 	if w.client == c {
 		w.client = nil
+		w.kitty_env = nil
 		w.current.Store(nil)
 		c.finish(at_once)
 	}
@@ -923,6 +932,30 @@ func (d *daemon) handle(conn net.Conn) {
 	case "list":
 		reply(response{Sessions: d.list()})
 		return
+	case "processes":
+		// Not in the loop of the window, as kitty asks while drawing its tab
+		// bar, and the loop may be busy with output or a slow client
+		if w = d.find_window(&req); w == nil || w.has_ended() {
+			reply(response{Error: window_desc(&req)})
+			return
+		}
+		r := response{Pid: w.cmd.Process.Pid}
+		if rc, err := w.master.SyscallConn(); err == nil {
+			_ = rc.Control(func(fd uintptr) { r.ForegroundPgid, _ = unix.IoctlGetInt(int(fd), unix.TIOCGPGRP) })
+		}
+		reply(r)
+		return
+	case "kitty_env":
+		if w = d.find_window(&req); w == nil {
+			reply(response{Error: window_desc(&req)})
+			return
+		}
+		var r response
+		if !w.run_in_loop(func() { r.Env = w.kitty_env }) {
+			r = response{Error: window_desc(&req)}
+		}
+		reply(r)
+		return
 	case "run":
 		if err = check_name("session", req.Session); err != nil {
 			reply(response{Error: err.Error()})
@@ -1111,7 +1144,7 @@ func serve(domain, listen_on string, scrollback uint, started chan<- error) (err
 	if err != nil {
 		return err
 	}
-	d := &daemon{domain: domain, scrollback: scrollback, sessions: map[string]*session{}, exited: map[string]*exited_window{}, listener: l, empty: make(chan struct{})}
+	d := &daemon{domain: domain, scrollback: scrollback, sessions: map[string]*session{}, exited: map[string]*exited_window{}, empty: make(chan struct{})}
 	if lf, lerr := os.OpenFile(filepath.Join(log_dir, domain+".log"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); lerr == nil {
 		defer func() { _ = lf.Close() }()
 		d.logger = log.New(lf, "", log.LstdFlags)

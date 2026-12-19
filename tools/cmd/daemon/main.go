@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -177,6 +178,7 @@ func attach(opts *options, req request) (rc int, err error) {
 	req.Size, req.TakeOver = term_size(term), opts.TakeOver
 	var typed []byte
 	req.Terminal, typed = query_terminal(term)
+	req.Terminal.Kitty = kitty_vars()
 	conn, _, err := connect_and_request(opts.Domain, opts.To, req.Cmd == "run", req)
 	if err != nil {
 		return 1, err
@@ -234,6 +236,49 @@ func attach(opts *options, req request) (rc int, err error) {
 		case frame_detached:
 			msg = "\r\n[detached: attached elsewhere]\r\n"
 			return 0, nil
+		}
+	}
+}
+
+// The variables the daemon removes from the environment of its programs, as
+// those of the kitty that started the program, which it outlives, see SetKittyEnv()
+var kitty_var_names = []string{"KITTY_PID", "KITTY_WINDOW_ID", "KITTY_LISTEN_ON"}
+
+func kitty_vars() (ans []string) {
+	for _, k := range kitty_var_names {
+		// fd: is an fd of the client
+		if v := os.Getenv(k); v != "" && !strings.HasPrefix(v, "fd:") {
+			ans = append(ans, k+"="+v)
+		}
+	}
+	return
+}
+
+// In a kitten run by a program in a window of the daemon, set the KITTY_
+// variables to those of the kitty attached to the window, as kittens such as
+// ssh and @ need them, and they change each time the window is attached. Only
+// in kittens that need them, as programs they run keep them, such as the shell
+// run by the run-shell kitten.
+func SetKittyEnv() {
+	domain, session, id := os.Getenv("KITTY_DAEMON_DOMAIN"), os.Getenv("KITTY_DAEMON_SESSION"), os.Getenv("KITTY_DAEMON_WINDOW")
+	if domain == "" || os.Getenv("KITTY_PID") != "" {
+		return
+	}
+	window, err := strconv.Atoi(id)
+	if err != nil {
+		return
+	}
+	conn, err := connect(domain, "", false)
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	if resp, err := request_response(conn, request{Cmd: "kitty_env", Session: session, Window: window}); err == nil {
+		for _, x := range resp.Env {
+			if k, v, found := strings.Cut(x, "="); found && slices.Contains(kitty_var_names, k) {
+				_ = os.Setenv(k, v)
+			}
 		}
 	}
 }

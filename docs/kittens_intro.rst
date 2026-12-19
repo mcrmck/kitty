@@ -24,6 +24,7 @@ Extend with kittens
    kittens/hyperlinked_grep
    kittens/transfer
    kittens/ssh
+   kittens/daemon
    kittens/custom
    kittens/*
 
@@ -121,5 +122,10 @@ Some prominent kittens:
 
 :doc:`Clipboard <kittens/clipboard>`
     Copy/paste to the clipboard from shell scripts, even over SSH.
+
+
+:doc:`Persistent sessions <kittens/daemon>`
+    Keep the programs in kitty windows running when kitty quits or crashes,
+    and attach to them again later.
 
 You can also :doc:`Learn to create your own kittens <kittens/custom>`.

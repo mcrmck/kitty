@@ -76,6 +76,9 @@ type terminal_info struct {
 	DA1 string `json:"da1,omitempty"`
 	// The reply to CSI ? 996 n, the color scheme preference, without the CSI
 	ColorScheme string `json:"color_scheme,omitempty"`
+	// The KITTY_ variables of the kitty the client runs in, for the kittens
+	// run in the window, see SetKittyEnv()
+	Kitty []string `json:"kitty,omitempty"`
 }
 
 type window_info struct {
@@ -104,6 +107,13 @@ type response struct {
 	// The exit status of the window of the status command, if it exited
 	Exited   *int           `json:"exited,omitempty"`
 	Sessions []session_info `json:"sessions,omitempty"`
+	// For processes: the pid of the program of the window and the foreground
+	// process group of its pty, for kitty to find its processes, which run on
+	// the same computer
+	Pid            int `json:"pid,omitempty"`
+	ForegroundPgid int `json:"foreground_pgid,omitempty"`
+	// For kitty_env: the Kitty variables of the attached client, see terminal_info
+	Env []string `json:"env,omitempty"`
 }
 
 type win_size struct {

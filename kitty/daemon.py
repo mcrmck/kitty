@@ -7,10 +7,14 @@
 # quitting or crashing. kitty itself knows only the domain and the uid of the
 # window in the daemon, to attach to it again when restoring a session.
 
+import json
+import os
 import re
 import secrets
+import socket
+import struct
 import subprocess
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from .constants import clear_handled_signals, kitten_exe
 from .utils import log_error
@@ -19,6 +23,34 @@ from .utils import log_error
 valid_name = re.compile(r'^[a-zA-Z0-9_.-]{1,64}$')
 valid_uid = re.compile(r'^[a-zA-Z0-9_-]{1,64}$')
 DEFAULT_SESSION = 'main'
+# Keep in sync with protocol_version and the frames in tools/cmd/daemon/protocol.go
+PROTOCOL_VERSION = 1
+FRAME_REQUEST = b'c'
+
+
+def socket_path(domain: str) -> str:
+    # The socket of the daemon of the domain, see socket_dir() in tools/cmd/daemon
+    base = os.environ.get('XDG_RUNTIME_DIR', '')
+    if not base or not os.path.isdir(base):
+        base = os.environ.get('TMPDIR') or '/tmp'
+    return os.path.join(base, f'kitty-daemon-{os.getuid()}', f'{domain}.sock')
+
+
+def request(domain: str, req: dict[str, Any], timeout: float = 0.5) -> dict[str, Any]:
+    # Send a request to the daemon of the domain, which must be running, and return its response
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(socket_path(domain))
+        payload = json.dumps({**req, 'version': PROTOCOL_VERSION}).encode()
+        s.sendall(FRAME_REQUEST + struct.pack('>I', len(payload)) + payload)
+        with s.makefile('rb') as f:
+            hdr = f.read(5)
+            if len(hdr) != 5 or hdr[:1] != FRAME_REQUEST:
+                raise OSError('The daemon closed the connection without a response')
+            ans: dict[str, Any] = json.loads(f.read(struct.unpack('>I', hdr[1:])[0]))
+    if ans.get('error'):
+        raise OSError(ans['error'])
+    return ans
 
 
 def check_domain(domain: str) -> str:
@@ -65,6 +97,13 @@ class DaemonWindow(NamedTuple):
             ans += ['--take-over', '--rerun']
         ans.append('--')
         return ans + argv
+
+    def processes(self) -> tuple[int, int]:
+        # The pid of the program and the foreground process group of its pty
+        # in the daemon, the processes run on this computer, so the usual
+        # functions get their command lines, working directories, etc.
+        ans = request(self.domain, {'cmd': 'processes', 'uid': self.uid})
+        return ans['pid'], ans['foreground_pgid']
 
     def kill(self) -> None:
         # Hang up the program in the window of the daemon, when the kitty window is closed

@@ -1292,6 +1292,8 @@ class Window:
                     return session_name == active_session or session_name == most_recent_session
 
             return pat.search(session_name) is not None
+        if field == 'domain':
+            return pat.search(self.child.daemon.domain if self.child.daemon else '') is not None
         return False
 
     def matches_query(
@@ -3047,8 +3049,8 @@ class Window:
                 set_cwd_in_cmdline(path_from_osc7_url(self.screen.last_reported_cwd), cmd)
             return SerializedChild(cmd=tuple(cmd))
         if not ser_opts.use_foreground_process or self.child.daemon:
-            # the foreground process of a window in a domain is the client,
-            # restoring attaches to the window of the daemon, see as_launch_command()
+            # restoring attaches to the window of the daemon, with what runs in
+            # it, see as_launch_command()
             return SerializedChild()
         if kssh_cmdline := self.ssh_kitten_cmdline():
             remove_env_var_from_cmdline('KITTY_SI_RUN_COMMAND_AT_STARTUP', kssh_cmdline)

@@ -34,6 +34,7 @@ import (
 	shm "github.com/kovidgoyal/go-shm/v3"
 	"github.com/kovidgoyal/kitty"
 	"github.com/kovidgoyal/kitty/tools/cli"
+	"github.com/kovidgoyal/kitty/tools/cmd/daemon"
 	"github.com/kovidgoyal/kitty/tools/themes"
 	"github.com/kovidgoyal/kitty/tools/tty"
 	"github.com/kovidgoyal/kitty/tools/tui"
@@ -1101,6 +1102,7 @@ func run_ssh(ssh_args, server_args, found_extra_args []string, ssh_config_channe
 }
 
 func main(cmd *cli.Command, o *Options, args []string) (rc int, err error) {
+	daemon.SetKittyEnv()
 	if len(args) > 0 {
 		switch args[0] {
 		case "use-python":

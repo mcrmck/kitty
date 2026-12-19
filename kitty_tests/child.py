@@ -972,3 +972,66 @@ class FirstWindowExitCodeTest(BaseTest):
         # No program was started
         with patch('kitty.boss.log_error', errors.append):
             self.ae(FirstWindowExitCode().wait_for_exit(), 1)
+
+
+class DaemonWindowTest(BaseTest):
+    def test_processes_of_program_in_daemon(self):
+        # A program in a window of the daemon, see launch --domain, runs on
+        # this computer, so kitty finds its processes as for any window, from
+        # its pid and the foreground process group of its pty in the daemon
+        import pty
+
+        from kitty.daemon import DaemonWindow
+
+        # not a long path, sockets have a short limit on macOS
+        tdir = os.path.realpath(tempfile.mkdtemp(dir='/tmp'))
+        self.addCleanup(shutil.rmtree, tdir, True)
+        sub = os.path.join(tdir, 'sub')
+        os.mkdir(sub)
+        env = {**os.environ, 'XDG_RUNTIME_DIR': tdir}
+        self.enterContext(patch.dict(os.environ, {'XDG_RUNTIME_DIR': tdir}))
+        dw = DaemonWindow('t', 'u-1')
+
+        def kitten(*args: str) -> None:
+            subprocess.run([kitten_exe(), 'daemon', *args, '--domain=t'], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        # with job control, sleep is in a process group of its own, in the foreground
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execve(kitten_exe(), dw.wrap(['/bin/sh', '-c', f'set -m; cd {sub}; echo started; sleep 60; :']), env)
+        self.addCleanup(os.close, fd)
+        self.addCleanup(kitten, 'kill', '--uid=u-1')
+        out = b''
+        end = time.monotonic() + 10
+        while b'started' not in out and time.monotonic() < end:
+            if select([fd], [], [], 0.1)[0]:
+                data = os.read(fd, 65536)
+                if b'\x1b[c' in data:
+                    # the client waits for the reply to DA1 before attaching
+                    os.write(fd, b'\x1b[?62;c')
+                out += data
+        self.assertIn(b'started', out)
+        c = Child(['unused'], '/', daemon=dw)
+        c.pid, c.child_fd = pid, fd
+        root = c.root_pid
+        self.assertNotEqual(root, pid)
+        self.ae(c.current_cwd, sub)
+        self.ae(os.path.basename(cmdline_of_pid(root or 0)[0]), 'sh')
+        end = time.monotonic() + 10
+        while 'sleep' not in (c.get_foreground_exe() or '') and time.monotonic() < end:
+            time.sleep(0.05)
+        self.ae(os.path.basename(c.get_foreground_exe() or ''), 'sleep')
+        self.ae(c.get_foreground_cwd(), sub)
+        fg = c.foreground_processes
+        self.ae([os.path.basename((p['cmdline'] or [''])[0]) for p in fg], ['sleep'])
+        self.ae(c.foreground_cmdline[-2:], ['sleep', '60'])
+        # the client is the program, when the daemon cannot be asked
+        kitten('kill', '--uid=u-1')
+        # read what the client writes as it ends, so that it does not block
+        with suppress(OSError):
+            while os.read(fd, 65536):
+                pass
+        os.waitpid(pid, 0)
+        c = Child(['unused'], '/', daemon=dw)
+        c.pid = os.getpid()
+        self.ae(c.root_pid, os.getpid())

@@ -445,7 +445,10 @@ class TestSessions(BaseTest):
         # restoring attaches to the window, or runs it again
         self.ae(load(saved), DaemonWindow('work', dw.uid, 'main', True))
         self.ae(load([*saved[:2], '--add-to-session=42', *saved[2:]]), DaemonWindow('work', dw.uid, 's42', True))
-        self.ae(DaemonWindow('work', 'u-1', 'main', True).wrap(['vim'])[2:], ['run', '--domain=work', '--session=main', '--uid=u-1', '--take-over', '--rerun', '--', 'vim'])
+        self.ae(
+            DaemonWindow('work', 'u-1', 'main', True).wrap(['vim'])[2:],
+            ['run', '--domain=work', '--session=main', '--uid=u-1', '--take-over', '--rerun', '--', 'vim'],
+        )
         self.ae(dw.wrap([])[-2:], [f'--uid={dw.uid}', '--'])
         # the domain of the source window
         for args, inherits in (
@@ -472,6 +475,15 @@ class TestSessions(BaseTest):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 load(bad)
         self.ae((session_for_daemon(''), session_for_daemon('a b/c'), session_for_daemon('x' * 70)), ('main', 'a_b_c', 'x' * 64))
+        # the domain match field
+        import re
+
+        def matches(w: object, q: str) -> bool:
+            return Window.matches(cast(Window, w), 'domain', re.compile(q), '', '')
+
+        no_domain = SimpleNamespace(child=SimpleNamespace(daemon=None))
+        self.ae((matches(window, '^work$'), matches(window, 'other'), matches(window, '^$')), (True, False, False))
+        self.ae((matches(no_domain, 'work'), matches(no_domain, '^$')), (False, True))
 
     def test_session_cwd_resolution(self) -> None:
         from kitty.child import Child

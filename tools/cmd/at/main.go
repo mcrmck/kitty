@@ -20,6 +20,7 @@ import (
 
 	"github.com/kovidgoyal/kitty"
 	"github.com/kovidgoyal/kitty/tools/cli"
+	"github.com/kovidgoyal/kitty/tools/cmd/daemon"
 	"github.com/kovidgoyal/kitty/tools/crypto"
 	"github.com/kovidgoyal/kitty/tools/tty"
 	"github.com/kovidgoyal/kitty/tools/tui"
@@ -379,6 +380,7 @@ func setup_global_options(cmd *cli.Command) (err error) {
 	if global_options.already_setup {
 		return nil
 	}
+	daemon.SetKittyEnv()
 	err = cmd.GetOptionValues(&rc_global_opts)
 	if err != nil {
 		return err

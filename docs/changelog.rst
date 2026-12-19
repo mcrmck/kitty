@@ -167,6 +167,14 @@ Detailed list of changes
   other programs. The desktop-ui kitten also now provides the icon theme to
   programs, from the new ``icon_theme`` option or the KDE and GTK settings
 
+- :doc:`Persistent sessions </kittens/daemon>`: windows created with
+  :option:`launch --domain` run their programs in a daemon, so they keep
+  running when kitty quits or crashes. Restoring a saved session attaches to them
+  again, with their screen, scrollback and images. The :doc:`ssh kitten
+  </kittens/ssh>` has a new :opt:`persist <kitten-ssh.persist>` option to keep
+  the remote program running and attach to it again when the connection is lost
+  (:iss:`391`)
+
 - New protocols for terminal programs:
 
   - :doc:`Smooth scrolling <smooth-scrolling-protocol>` of rectangular regions

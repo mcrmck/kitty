@@ -85,7 +85,7 @@ MATCH_WINDOW_OPTION = """\
 --match -m
 The window to match. Match specifications are of the form: :italic:`field:query`.
 Where :italic:`field` can be one of: :code:`id`, :code:`title`, :code:`pid`, :code:`cwd`, :code:`cmdline`, :code:`num`,
-:code:`env`, :code:`var`, :code:`state`, :code:`neighbor`, :code:`session` and :code:`recent`.
+:code:`env`, :code:`var`, :code:`state`, :code:`neighbor`, :code:`session`, :code:`domain` and :code:`recent`.
 :italic:`query` is the expression to match. Expressions can be either a number or a regular expression, and can be
 :ref:`combined using Boolean operators <search_syntax>`.
 
@@ -113,6 +113,9 @@ session of their tab.
 Use the expression :code:`^$` to match windows that do not belong to a session and
 :code:`.` to match the currently active session and :code:`~` to match either the currently
 active session or the last active session when no session is active.
+
+The field :code:`domain` matches windows whose program runs in the daemon of the specified domain, see
+:option:`launch --domain`. Use the expression :code:`^$` to match windows that are not in a domain.
 
 When using the :code:`env` field to match on environment variables, you can specify only the environment variable name
 or a name and value, for example, :code:`env:MY_ENV_VAR=2`.
@@ -148,7 +151,7 @@ MATCH_TAB_OPTION = """\
 --match -m
 The tab to match. Match specifications are of the form: :italic:`field:query`.
 Where :italic:`field` can be one of: :code:`id`, :code:`index`, :code:`title`, :code:`window_id`, :code:`window_title`,
-:code:`pid`, :code:`cwd`, :code:`cmdline` :code:`env`, :code:`var`, :code:`state`, :code:`session` and :code:`recent`.
+:code:`pid`, :code:`cwd`, :code:`cmdline` :code:`env`, :code:`var`, :code:`state`, :code:`session`, :code:`domain` and :code:`recent`.
 :italic:`query` is the expression to match. Expressions can be either a number or a regular expression, and can be
 :ref:`combined using Boolean operators <search_syntax>`.
 
@@ -175,7 +178,8 @@ active session or the last active session when no session is active.
 
 When using the :code:`env` field to match on environment variables, you can specify only the environment variable name
 or a name and value, for example, :code:`env:MY_ENV_VAR=2`. Tabs containing any window with the specified environment
-variables are matched. Similarly, :code:`var` matches tabs containing any window with the specified user variable.
+variables are matched. Similarly, :code:`var` matches tabs containing any window with the specified user variable
+and :code:`domain` tabs containing any window in the specified domain.
 
 The field :code:`state` matches on the state of the tab. Supported states are:
 :code:`active`, :code:`focused`, :code:`needs_attention`, :code:`parent_active`, :code:`parent_focused`

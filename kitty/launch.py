@@ -425,7 +425,8 @@ session belonging to that file.
 
 --domain
 Run the program in a pty of the daemon of the specified domain, rather than in
-the pty of the window, so that it keeps running when kitty quits or crashes. The
+the pty of the window, so that it keeps running when kitty quits or crashes, see
+:doc:`/kittens/daemon`. The
 window runs :code:`kitten daemon run`, which attaches to the program. Closing
 the window ends the program, quitting kitty or closing its OS window does not,
 the windows are attached to again when restoring a session saved with
@@ -1192,9 +1193,10 @@ def _launch(
 
     cmd = args or None
     if opts.copy_cmdline and source_child:
-        # the foreground process of a window in a domain is the client of the
-        # daemon, see launch --domain
-        cmd = list(source_child.argv) if source_child.daemon else source_child.foreground_cmdline
+        cmd = source_child.foreground_cmdline
+        if source_child.daemon and source_child.daemon_pid is None:
+            # the daemon could not say, the foreground process is its client
+            cmd = list(source_child.argv)
     active = boss.active_window
     # Checked before creating the new window, as a new OS window can take the focus
     kitty_was_focused = current_focused_os_window_id() > 0

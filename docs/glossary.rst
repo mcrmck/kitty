@@ -176,6 +176,21 @@ Variables that kitty sets when running child programs
    is running. Allows programs to tell kitty to reload its config by sending it
    the SIGUSR1 signal.
 
+.. envvar:: KITTY_DAEMON_DOMAIN
+
+   For programs running in a window of the daemon of a domain, see
+   :doc:`kittens/daemon`, the name of the domain. :envvar:`KITTY_DAEMON_SESSION`
+   and :envvar:`KITTY_DAEMON_WINDOW` are the name of the session of the daemon and
+   the number of the window in it.
+
+.. envvar:: KITTY_DAEMON_SESSION
+
+   See :envvar:`KITTY_DAEMON_DOMAIN`.
+
+.. envvar:: KITTY_DAEMON_WINDOW
+
+   See :envvar:`KITTY_DAEMON_DOMAIN`.
+
 .. envvar:: KITTY_PUBLIC_KEY
 
    A public key that programs can use to communicate securely with kitty using

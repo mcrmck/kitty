@@ -10,8 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -761,4 +763,88 @@ func TestDaemonRerun(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = conn.Close()
+}
+
+func TestDaemonProcesses(t *testing.T) {
+	dial := start_daemon(t)
+	conn := dial()
+	resp := run_in_window(t, conn, `echo started; exec sleep 60`)
+	read_until(t, conn, "started")
+	q := dial()
+	p, err := request_response(q, request{Cmd: "processes", Uid: resp.Uid})
+	_ = q.Close()
+	if err != nil || p.Pid <= 0 {
+		t.Fatalf("processes: %+v %v", p, err)
+	}
+	// the program is the leader of the session and process group of its pty
+	if p.ForegroundPgid != p.Pid {
+		t.Fatalf("the foreground process group %d is not that of the program %d", p.ForegroundPgid, p.Pid)
+	}
+	if err = syscall.Kill(p.Pid, 0); err != nil {
+		t.Fatalf("the pid %d is not that of a process: %v", p.Pid, err)
+	}
+	_ = conn.Close()
+}
+
+// kitty asks while drawing, so the answer does not wait for the loop of the
+// window, here blocked sending output to a client that reads none of it
+func TestDaemonProcessesOfBusyWindow(t *testing.T) {
+	dial := start_daemon(t)
+	slow := dial()
+	resp := run_in_window(t, slow, `read x; yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxx | head -c 20000000; exec sleep 60`)
+	if err := write_frame(slow, frame_data, []byte("\r")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	q := dial()
+	start := time.Now()
+	p, err := request_response(q, request{Cmd: "processes", Uid: resp.Uid})
+	_ = q.Close()
+	if err != nil || p.Pid <= 0 {
+		t.Fatalf("processes: %+v %v", p, err)
+	}
+	if d := time.Since(start); d > frozen_client_timeout/4 {
+		t.Fatalf("processes took %s", d)
+	}
+	_ = slow.Close()
+}
+
+func TestDaemonKittyEnv(t *testing.T) {
+	dial := start_daemon(t)
+	conn := dial()
+	resp, err := request_response(conn, request{Cmd: "run", Session: "s", Name: "w", Size: win_size{Columns: 20, Lines: 5},
+		Argv: []string{"/bin/sh", "-c", `echo started; exec sleep 60`}, Terminal: terminal_info{Kitty: []string{"KITTY_PID=123", "KITTY_WINDOW_ID=4"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read_until(t, conn, "started")
+	for _, k := range kitty_var_names {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+	t.Setenv("KITTY_DAEMON_DOMAIN", "test")
+	t.Setenv("KITTY_DAEMON_SESSION", "s")
+	t.Setenv("KITTY_DAEMON_WINDOW", strconv.Itoa(resp.Window))
+	SetKittyEnv()
+	if os.Getenv("KITTY_PID") != "123" || os.Getenv("KITTY_WINDOW_ID") != "4" {
+		t.Fatalf("SetKittyEnv() set: %q %q", os.Getenv("KITTY_PID"), os.Getenv("KITTY_WINDOW_ID"))
+	}
+	// those of the attached client only
+	_ = conn.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		q := dial()
+		r, err := request_response(q, request{Cmd: "kitty_env", Session: "s", Window: resp.Window})
+		_ = q.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(r.Env) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the variables of the detached client are kept: %v", r.Env)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

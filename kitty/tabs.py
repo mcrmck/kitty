@@ -2019,7 +2019,7 @@ class Tab:  # {{{
                     if w.matches_query(field, query):
                         return True
                 return False
-            case 'var' | 'env':
+            case 'var' | 'env' | 'domain':
                 for w in self:
                     if w.matches_query(field, query):
                         return True

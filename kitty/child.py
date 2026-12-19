@@ -479,6 +479,8 @@ class Child:
         self.is_clone_launch = is_clone_launch
         # The window of the daemon the program runs in, see launch --domain
         self.daemon = daemon
+        # The pid of its program, see foreground_pgrp()
+        self.daemon_pid: int | None = None
         self.launch_request = launch_request
         self.id = next(child_counter)
         # Used to cache the root pid, see root_pid
@@ -721,16 +723,17 @@ class Child:
         env_with_pid: str | None = None
         if self.daemon is not None:
             # The program, with the wrappers above, runs in a pty of the daemon,
-            # kitty runs the client that attaches to it. The client is not one
-            # of kitty_wrappers, it runs nothing, so it is the root process.
+            # kitty runs the client that attaches to it. kitty_wrappers are
+            # those of the program, see foreground_pgrp().
             argv = self.daemon.wrap(argv)
             final_exe = argv[0]
         if hold:
             hold_argv = cmdline_for_hold()
             argv = hold_argv + argv
             final_exe = argv[0]
-            # run-shell runs the command as a child and then execs the shell
-            kitty_wrappers.insert(0, KittyWrapper(tuple(hold_argv), True))
+            if self.daemon is None:
+                # run-shell runs the command as a child and then execs the shell
+                kitty_wrappers.insert(0, KittyWrapper(tuple(hold_argv), True))
             if self.process_exit_token_fd > -1:
                 # Only for this run-shell, which is run first, so that it takes
                 # the token before anything else runs. It is not given to a
@@ -808,12 +811,26 @@ class Child:
             ans['cwd'] = cwd_of_process(pid) or None
         return ans
 
+    def foreground_pgrp(self) -> int:
+        # For a program in a window of the daemon, see launch --domain, the
+        # foreground process group of its pty in the daemon. The program runs
+        # on this computer, so the usual functions work with it and its pid,
+        # daemon_pid. If the daemon cannot say, as when it exited, the client
+        # is the program.
+        if self.daemon is not None:
+            with suppress(Exception):
+                self.daemon_pid, pgrp = self.daemon.processes()
+                return pgrp
+            self.daemon_pid = None
+        assert self.child_fd is not None
+        return os.tcgetpgrp(self.child_fd)
+
     @property
     def foreground_processes(self) -> list[ProcessDesc]:
         if self.child_fd is None:
             return []
         try:
-            pgrp = os.tcgetpgrp(self.child_fd)
+            pgrp = self.foreground_pgrp()
             foreground_processes = processes_in_group(pgrp) if pgrp >= 0 else []
             return [self.process_desc(x) for x in foreground_processes]
         except Exception:
@@ -824,7 +841,7 @@ class Child:
         if self.child_fd is None:
             return []
         try:
-            foreground_process_group_id = os.tcgetpgrp(self.child_fd)
+            foreground_process_group_id = self.foreground_pgrp()
             if foreground_process_group_id < 0:
                 return []
             gmap = process_group_map()
@@ -905,7 +922,10 @@ class Child:
         """
         if self.resolved_root_pid is not None:
             return self.resolved_root_pid
-        pid = self.pid
+        if self.daemon is not None and self.daemon_pid is None:
+            with suppress(Exception):
+                self.daemon_pid = self.daemon.processes()[0]
+        pid = self.daemon_pid or self.pid
         if pid is None or not self.kitty_wrappers:
             return pid
         # Whether the result can never change and so can be cached
@@ -959,7 +979,7 @@ class Child:
     def get_pid_for_cwd(self, oldest: bool = False) -> int | None:
         with suppress(Exception):
             assert self.child_fd is not None
-            pgrp = os.tcgetpgrp(self.child_fd)
+            pgrp = self.foreground_pgrp()
             foreground_processes = processes_in_group(pgrp) if pgrp >= 0 else []
             if foreground_processes:
                 # there is no easy way that I know of to know which process is the
@@ -1040,6 +1060,7 @@ class Child:
                 pass
 
     def get_memory_used_by_child(self) -> int:
-        if self.pid is None:
+        pid = self.root_pid if self.daemon is not None else self.pid
+        if pid is None:
             return -1
-        return memory_used_by_process_tree_rooted_at(self.pid, check_if_cgroup_root=False)
+        return memory_used_by_process_tree_rooted_at(pid, check_if_cgroup_root=False)
