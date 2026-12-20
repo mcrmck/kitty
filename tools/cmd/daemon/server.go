@@ -1030,13 +1030,19 @@ func (d *daemon) handle(conn net.Conn) {
 			return
 		}
 		if req.Cmd == "kill" {
-			if req.Owner != "" && w.owner_name() != req.Owner {
-				reply(response{Error: "The window was taken over by another terminal, its program was not ended"})
-				return
+			// in the loop of the window, so that a take over is either done before the check of the owner, or after the
+			// program is ended
+			if !w.run_in_loop(func() {
+				if req.Owner != "" && w.owner_name() != req.Owner {
+					reply(response{Error: "The window was taken over by another terminal, its program was not ended"})
+					return
+				}
+				w.killed.Store(true)
+				_ = syscall.Kill(-w.cmd.Process.Pid, syscall.SIGHUP)
+				reply(response{})
+			}) {
+				reply(response{Error: window_desc(&req)})
 			}
-			w.killed.Store(true)
-			_ = syscall.Kill(-w.cmd.Process.Pid, syscall.SIGHUP)
-			reply(response{})
 			return
 		}
 	default:
