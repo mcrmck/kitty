@@ -117,7 +117,7 @@ class DaemonWindow(NamedTuple):
         # The pid of the program and the foreground process group of its pty
         # in the daemon, the processes run on this computer, so the usual
         # functions get their command lines, working directories, etc.
-        ans = request(self.domain, {'cmd': 'processes', 'uid': self.uid})
+        ans = request(self.domain, {'cmd': 'processes', 'uid': self.uid}, timeout=0.2)
         return ans['pid'], ans['foreground_pgid']
 
     def kill(self) -> None:

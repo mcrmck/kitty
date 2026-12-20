@@ -1035,3 +1035,25 @@ class DaemonWindowTest(BaseTest):
         c = Child(['unused'], '/', daemon=dw)
         c.pid = os.getpid()
         self.ae(c.root_pid, os.getpid())
+
+    def test_unanswering_daemon(self):
+        # kitty asks the daemon while drawing, a daemon that does not answer,
+        # as when it is stopped, is not asked again for a while
+        daemon = Mock()
+        daemon.processes.side_effect = TimeoutError()
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        c = Child(['unused'], '/', daemon=daemon)
+        c.pid, c.child_fd = os.getpid(), master
+        for i in range(3):
+            # the client is the program then
+            self.ae(c.foreground_pgrp(), os.tcgetpgrp(master))
+            self.ae(c.root_pid, os.getpid())
+        self.ae(daemon.processes.call_count, 1)
+        c.daemon_unanswered_until = 0
+        daemon.processes.side_effect = None
+        daemon.processes.return_value = (123, 456)
+        self.ae(c.foreground_pgrp(), 456)
+        self.ae(c.daemon_pid, 123)
+        self.ae(daemon.processes.call_count, 2)

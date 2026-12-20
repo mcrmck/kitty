@@ -446,6 +446,8 @@ class KittyWrapper(NamedTuple):
 
 
 child_counter = count()
+# Seconds before asking the daemon of a window again after it did not answer, see Child.ask_daemon()
+daemon_retry_after = 5.0
 
 
 class Child:
@@ -481,6 +483,8 @@ class Child:
         self.daemon = daemon
         # The pid of its program, see foreground_pgrp()
         self.daemon_pid: int | None = None
+        # Until when the daemon is not asked again, after it did not answer
+        self.daemon_unanswered_until = 0.0
         self.launch_request = launch_request
         self.id = next(child_counter)
         # Used to cache the root pid, see root_pid
@@ -817,13 +821,25 @@ class Child:
         # on this computer, so the usual functions work with it and its pid,
         # daemon_pid. If the daemon cannot say, as when it exited, the client
         # is the program.
-        if self.daemon is not None:
-            with suppress(Exception):
-                self.daemon_pid, pgrp = self.daemon.processes()
-                return pgrp
-            self.daemon_pid = None
+        if (ans := self.ask_daemon()) is not None:
+            return ans[1]
         assert self.child_fd is not None
         return os.tcgetpgrp(self.child_fd)
+
+    def ask_daemon(self) -> tuple[int, int] | None:
+        # The pid of the program in the window of the daemon and the foreground
+        # process group of its pty. kitty asks while drawing, so after the
+        # daemon did not answer, as when it is stopped or exited, it is not
+        # asked for a while.
+        if self.daemon is None or monotonic() < self.daemon_unanswered_until:
+            return None
+        try:
+            ans = self.daemon.processes()
+        except Exception:
+            self.daemon_pid, self.daemon_unanswered_until = None, monotonic() + daemon_retry_after
+            return None
+        self.daemon_pid = ans[0]
+        return ans
 
     @property
     def foreground_processes(self) -> list[ProcessDesc]:
@@ -922,9 +938,8 @@ class Child:
         """
         if self.resolved_root_pid is not None:
             return self.resolved_root_pid
-        if self.daemon is not None and self.daemon_pid is None:
-            with suppress(Exception):
-                self.daemon_pid = self.daemon.processes()[0]
+        if self.daemon_pid is None:
+            self.ask_daemon()
         pid = self.daemon_pid or self.pid
         if pid is None or not self.kitty_wrappers:
             return pid
