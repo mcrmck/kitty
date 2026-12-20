@@ -829,6 +829,47 @@ func TestDaemonProcessesOfBusyWindow(t *testing.T) {
 	_ = slow.Close()
 }
 
+// A window run with a number of lines of scrollback keeps that many, kitty
+// gives its scrollback_lines, others that of the daemon
+func TestDaemonWindowScrollback(t *testing.T) {
+	dial := start_daemon(t)
+	three := uint(3)
+	var conns []net.Conn
+	for i, scrollback := range []*uint{&three, nil} {
+		desc, uid := "the default", fmt.Sprint("scrollback", i)
+		if scrollback != nil {
+			desc = fmt.Sprint(*scrollback)
+		}
+		conn := dial()
+		resp, err := request_response(conn, request{Cmd: "run", Session: "s", Uid: uid, Size: win_size{Columns: 20, Lines: 5}, Scrollback: scrollback,
+			Argv: []string{"/bin/sh", "-c", `i=10; while [ $i -lt 40 ]; do echo L$i; i=$((i+1)); done; echo END; exec sleep 60`}})
+		if err != nil || resp.Error != "" {
+			t.Fatalf("run: %+v %v", resp, err)
+		}
+		read_until(t, conn, "END")
+		_ = conn.Close()
+		conn = dial()
+		conns = append(conns, conn)
+		if resp, err = request_response(conn, request{Cmd: "attach", Uid: uid, Size: win_size{Columns: 20, Lines: 5}}); err != nil || resp.Error != "" {
+			t.Fatalf("attach: %+v %v", resp, err)
+		}
+		// the history holds at least as many lines as the screen, 5
+		state := read_until(t, conn, "END")
+		if has := bytes.Contains(state, []byte("L12")); has != (scrollback == nil) {
+			t.Fatalf("scrollback: %s, the oldest line is in the state: %v", desc, has)
+		}
+		if !bytes.Contains(state, []byte("L33")) {
+			t.Fatalf("scrollback: %s, a line in the history is not in the state: %q", desc, state)
+		}
+	}
+	for i, conn := range conns {
+		killer := dial()
+		_, _ = request_response(killer, request{Cmd: "kill", Uid: fmt.Sprint("scrollback", i)})
+		_ = killer.Close()
+		_ = conn.Close()
+	}
+}
+
 func TestDaemonKittyEnv(t *testing.T) {
 	dial := start_daemon(t)
 	conn := dial()

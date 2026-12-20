@@ -69,6 +69,9 @@ type request struct {
 	// For run: if the window with the uid exited, forget its exit status and
 	// run the program again, as kitty does when restoring a session
 	Rerun bool `json:"rerun,omitempty"`
+	// For run: the number of lines of scrollback of a new window, rather than
+	// that of the daemon, see serve --scrollback
+	Scrollback *uint `json:"scrollback,omitempty"`
 	// The colors of the terminal of the client and its replies to the
 	// queries the daemon answers for it while no client is attached, see
 	// query_terminal()

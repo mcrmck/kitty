@@ -725,7 +725,7 @@ class Child:
             # The program, with the wrappers above, runs in a pty of the daemon,
             # kitty runs the client that attaches to it. kitty_wrappers are
             # those of the program, see foreground_pgrp().
-            argv = self.daemon.wrap(argv)
+            argv = self.daemon.wrap(argv, opts.scrollback_lines)
             final_exe = argv[0]
         if hold:
             hold_argv = cmdline_for_hold()

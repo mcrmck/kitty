@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -38,13 +39,15 @@ type options struct {
 	Rerun          bool
 	KeepExitStatus bool
 	Scrollback     int
+	// For run, empty for the default of the daemon
+	WindowScrollback string
 }
 
 // The options of each command, GetOptionValues() wants a field for each option and only those
 type domain_options struct{ Domain, To string }
 type run_options struct {
-	Domain, To, Session, Name, Uid  string
-	TakeOver, Rerun, KeepExitStatus bool
+	Domain, To, Session, Name, Uid, Scrollback string
+	TakeOver, Rerun, KeepExitStatus            bool
 }
 type attach_options struct {
 	Domain, To, Uid          string
@@ -437,7 +440,7 @@ func EntryPoint(root *cli.Command) {
 			var o run_options
 			err = cmd.GetOptionValues(&o)
 			opts.Domain, opts.To, opts.Session, opts.Name, opts.Uid = o.Domain, o.To, o.Session, o.Name, o.Uid
-			opts.TakeOver, opts.Rerun, opts.KeepExitStatus = o.TakeOver, o.Rerun, o.KeepExitStatus
+			opts.TakeOver, opts.Rerun, opts.KeepExitStatus, opts.WindowScrollback = o.TakeOver, o.Rerun, o.KeepExitStatus, o.Scrollback
 		case "attach":
 			var o attach_options
 			err = cmd.GetOptionValues(&o)
@@ -472,7 +475,20 @@ func EntryPoint(root *cli.Command) {
 			if opts.Rerun && opts.Uid == "" {
 				return 1, errors.New("--rerun needs --uid")
 			}
-			return attach(&opts, request{Cmd: "run", Session: opts.Session, Name: opts.Name, Uid: opts.Uid, Argv: args, Cwd: cwd, Env: os.Environ(), Rerun: opts.Rerun})
+			req := request{Cmd: "run", Session: opts.Session, Name: opts.Name, Uid: opts.Uid, Argv: args, Cwd: cwd, Env: os.Environ(), Rerun: opts.Rerun}
+			if opts.WindowScrollback != "" {
+				n, err := strconv.ParseInt(opts.WindowScrollback, 10, 64)
+				if err != nil {
+					return 1, fmt.Errorf("The number of lines of scrollback is not a number: %s", opts.WindowScrollback)
+				}
+				// negative numbers are effectively infinite, as for scrollback_lines
+				lines := uint(math.MaxUint32)
+				if n >= 0 {
+					lines = uint(min(n, math.MaxUint32))
+				}
+				req.Scrollback = &lines
+			}
+			return attach(&opts, req)
 		},
 	})
 	add_domain(sc)
@@ -480,6 +496,7 @@ func EntryPoint(root *cli.Command) {
 	sc.Add(cli.OptionSpec{Name: "--session", Default: "main", Help: "The name of the session to run the program in"})
 	sc.Add(cli.OptionSpec{Name: "--uid", Help: "A uid for the window, unique among those of all sessions. If there is a window with the uid, attach to it rather than running the program, so running again after the connection to the daemon was lost does not run the program twice."})
 	sc.Add(cli.OptionSpec{Name: "--rerun", Type: "bool-set", Help: "If the window with the :option:`--uid` exited, run the program again rather than exiting with its exit status. Used by kitty to restore windows in a domain, see :option:`launch --domain`."})
+	sc.Add(cli.OptionSpec{Name: "--scrollback", Help: "The number of lines of scrollback of the window, kept to show them on attaching, if a new window is created. Negative numbers are (effectively) infinite scrollback, as for :opt:`scrollback_lines`. By default, that of the daemon, see the :code:`--scrollback` option of :code:`kitten daemon serve`."})
 	sc.Add(cli.OptionSpec{Name: "--name", Help: "A name for the window. If the session has a window with the name, attach to it rather than running the program. Then a kitty session file that runs programs in named windows attaches to them again when they are still running."})
 	sc = parent.AddSubCommand(&cli.Command{
 		Name:             "attach",
@@ -605,5 +622,5 @@ func EntryPoint(root *cli.Command) {
 	})
 	add_domain(sc)
 	sc.Add(cli.OptionSpec{Name: "--listen-on", Help: "The address to listen on, like those of :option:`kitty --listen-on`, only unix: for now. By default a socket of the domain that only you can access."})
-	sc.Add(cli.OptionSpec{Name: "--scrollback", Default: "2000", Type: "int", Help: "The number of lines of scrollback of each window, kept to show them on attaching. The default is the same as for :opt:`scrollback_lines`. Each line takes about 12 bytes for each column."})
+	sc.Add(cli.OptionSpec{Name: "--scrollback", Default: "2000", Type: "int", Help: "The number of lines of scrollback of each window run without the :code:`--scrollback` option of :code:`kitten daemon run`, kept to show them on attaching. The default is the same as for :opt:`scrollback_lines`. Each line takes about 12 bytes for each column."})
 }

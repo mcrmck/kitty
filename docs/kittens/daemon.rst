@@ -91,5 +91,4 @@ Limitations
 The screen is restored with escape codes, so a few things the daemon cannot
 express that way are lost when attaching again, such as cells whose text is not
 one grapheme. The daemon keeps :opt:`scrollback_lines` lines of scrollback for
-each window, set with the :code:`--scrollback` option of :code:`kitten daemon
-serve`.
+each window, as kitty does, the value of the option when the window was created.

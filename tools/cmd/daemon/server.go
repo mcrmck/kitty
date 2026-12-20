@@ -376,7 +376,11 @@ func (d *daemon) new_window(sess_name string, req *request, before_start func(*w
 	if size.Columns == 0 || size.Lines == 0 {
 		size = win_size{Columns: 80, Lines: 24}
 	}
-	screen, err := vt.NewScreen(uint(size.Columns), uint(size.Lines), d.scrollback)
+	scrollback := d.scrollback
+	if req.Scrollback != nil {
+		scrollback = *req.Scrollback
+	}
+	screen, err := vt.NewScreen(uint(size.Columns), uint(size.Lines), scrollback)
 	if err != nil {
 		return nil, err
 	}

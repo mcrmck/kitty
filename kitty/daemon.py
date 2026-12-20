@@ -90,9 +90,13 @@ class DaemonWindow(NamedTuple):
     def new(cls, domain: str, uid: str = '', kitty_session_name: str = '') -> 'DaemonWindow':
         return cls(check_domain(domain), check_uid(uid) if uid else secrets.token_urlsafe(16), session_for_daemon(kitty_session_name), bool(uid))
 
-    def wrap(self, argv: list[str]) -> list[str]:
-        # The command that runs argv in the window of the daemon, or attaches to it if it is running
+    def wrap(self, argv: list[str], scrollback_lines: int | None = None) -> list[str]:
+        # The command that runs argv in the window of the daemon, or attaches
+        # to it if it is running. A new window keeps scrollback_lines of
+        # scrollback, as the kitty window, by default the number the daemon has.
         ans = [kitten_exe(), 'daemon', 'run', f'--domain={self.domain}', f'--session={self.session}', f'--uid={self.uid}']
+        if scrollback_lines is not None:
+            ans.append(f'--scrollback={scrollback_lines}')
         if self.restore:
             ans += ['--take-over', '--rerun']
         ans.append('--')
