@@ -930,6 +930,36 @@ func TestDaemonKillOwner(t *testing.T) {
 	_ = conn.Close()
 }
 
+// With both a uid and a name, run attaches to the window with the uid, and a
+// name is not used by two windows of a session
+func TestDaemonNameAndUid(t *testing.T) {
+	dial := start_daemon(t)
+	run := func(name, uid string) (response, error) {
+		conn := dial()
+		resp, err := request_response(conn, request{Cmd: "run", Session: "s", Name: name, Uid: uid, TakeOver: true,
+			Size: win_size{Columns: 20, Lines: 5}, Argv: []string{"/bin/sh", "-c", `exec sleep 60`}})
+		_ = conn.Close()
+		return resp, err
+	}
+	first, err := run("w", "u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := run("w", "u2"); err == nil {
+		t.Fatalf("a second window named w: %+v", r)
+	}
+	for _, name := range []string{"w", "other"} {
+		if r, err := run(name, "u1"); err != nil || r.Window != first.Window {
+			t.Fatalf("run with the uid and the name %s: %+v %v", name, r, err)
+		}
+	}
+	q := dial()
+	defer func() { _ = q.Close() }()
+	if r, err := request_response(q, request{Cmd: "list"}); err != nil || len(r.Sessions) != 1 || len(r.Sessions[0].Windows) != 1 {
+		t.Fatalf("list: %+v %v", r, err)
+	}
+}
+
 func TestDaemonKittyEnv(t *testing.T) {
 	dial := start_daemon(t)
 	conn := dial()

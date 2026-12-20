@@ -771,13 +771,22 @@ func (d *daemon) find_window(req *request) *window {
 }
 
 // The window with the uid or name of the request, or a new window, in which
-// case it is attached to by before_start and started is true.
+// case it is attached to by before_start and started is true. With both a uid
+// and a name, the window with the uid, the name of a session is not used by
+// two windows.
 func (d *daemon) find_or_run(req *request, before_start func(*window)) (w *window, started bool, err error) {
 	if req.Name != "" || req.Uid != "" {
 		d.run_mu.Lock()
 		defer d.run_mu.Unlock()
 		if w := d.find_window(req); w != nil {
 			return w, false, nil
+		}
+		if req.Name != "" && req.Uid != "" {
+			by_name := *req
+			by_name.Uid = ""
+			if d.find_window(&by_name) != nil {
+				return nil, false, fmt.Errorf("The session %q has a window named %q with another uid", req.Session, req.Name)
+			}
 		}
 	}
 	w, err = d.new_window(req.Session, req, before_start)
