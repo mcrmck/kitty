@@ -39,6 +39,7 @@ type options struct {
 	Rerun          bool
 	KeepExitStatus bool
 	Scrollback     int
+	Owner          string
 	// For run, empty for the default of the daemon
 	WindowScrollback string
 }
@@ -46,16 +47,16 @@ type options struct {
 // The options of each command, GetOptionValues() wants a field for each option and only those
 type domain_options struct{ Domain, To string }
 type run_options struct {
-	Domain, To, Session, Name, Uid, Scrollback string
-	TakeOver, Rerun, KeepExitStatus            bool
+	Domain, To, Session, Name, Uid, Scrollback, Owner string
+	TakeOver, Rerun, KeepExitStatus                   bool
 }
 type attach_options struct {
-	Domain, To, Uid          string
+	Domain, To, Uid, Owner   string
 	TakeOver, KeepExitStatus bool
 }
 
 type kill_options struct {
-	Domain, To, Uid string
+	Domain, To, Uid, Owner string
 }
 
 type serve_options struct {
@@ -179,7 +180,7 @@ func attach(opts *options, req request) (rc int, err error) {
 	// terminal is used for other things after
 	msg := ""
 	defer func() { _ = term.WriteAllString(reset_terminal + msg) }()
-	req.Size, req.TakeOver, req.KeepExitStatus = term_size(term), opts.TakeOver, opts.KeepExitStatus
+	req.Size, req.TakeOver, req.KeepExitStatus, req.Owner = term_size(term), opts.TakeOver, opts.KeepExitStatus, opts.Owner
 	var typed []byte
 	req.Terminal, typed = query_terminal(term)
 	req.Terminal.Kitty = kitty_vars()
@@ -432,6 +433,7 @@ func EntryPoint(root *cli.Command) {
 	add_take_over := func(sc *cli.Command) {
 		sc.Add(cli.OptionSpec{Name: "--take-over", Type: "bool-set", Help: "Attach even if the window is attached in another terminal, which is detached from it"})
 		sc.Add(cli.OptionSpec{Name: "--keep-exit-status", Type: "bool-set", Help: "Keep the exit status of the window with the uid for ten minutes after this client got it, for the :code:`status` command and for attaching again. For a client whose connection to the terminal can be lost before the terminal gets the exit status, as over ssh. Without it the exit status is dropped once the client has it."})
+		sc.Add(cli.OptionSpec{Name: "--owner", Help: "Who this client attaches for, such as a kitty window. Closing a kitty window ends its program with :code:`kitten daemon kill --owner`, which does nothing if another terminal took the window over since."})
 	}
 	get := func(cmd *cli.Command) error {
 		var err error
@@ -440,15 +442,15 @@ func EntryPoint(root *cli.Command) {
 			var o run_options
 			err = cmd.GetOptionValues(&o)
 			opts.Domain, opts.To, opts.Session, opts.Name, opts.Uid = o.Domain, o.To, o.Session, o.Name, o.Uid
-			opts.TakeOver, opts.Rerun, opts.KeepExitStatus, opts.WindowScrollback = o.TakeOver, o.Rerun, o.KeepExitStatus, o.Scrollback
+			opts.TakeOver, opts.Rerun, opts.KeepExitStatus, opts.WindowScrollback, opts.Owner = o.TakeOver, o.Rerun, o.KeepExitStatus, o.Scrollback, o.Owner
 		case "attach":
 			var o attach_options
 			err = cmd.GetOptionValues(&o)
-			opts.Domain, opts.To, opts.Uid, opts.TakeOver, opts.KeepExitStatus = o.Domain, o.To, o.Uid, o.TakeOver, o.KeepExitStatus
+			opts.Domain, opts.To, opts.Uid, opts.TakeOver, opts.KeepExitStatus, opts.Owner = o.Domain, o.To, o.Uid, o.TakeOver, o.KeepExitStatus, o.Owner
 		case "kill":
 			var o kill_options
 			err = cmd.GetOptionValues(&o)
-			opts.Domain, opts.To, opts.Uid = o.Domain, o.To, o.Uid
+			opts.Domain, opts.To, opts.Uid, opts.Owner = o.Domain, o.To, o.Uid, o.Owner
 		case "serve":
 			var o serve_options
 			err = cmd.GetOptionValues(&o)
@@ -567,6 +569,7 @@ func EntryPoint(root *cli.Command) {
 			} else if len(args) > 0 {
 				return 1, errors.New("Give either --uid or the session and window, not both")
 			}
+			req.Owner = opts.Owner
 			conn, err := connect_to_running(opts.Domain, opts.To)
 			if err != nil {
 				return 1, err
@@ -578,6 +581,7 @@ func EntryPoint(root *cli.Command) {
 	})
 	add_domain(sc)
 	sc.Add(cli.OptionSpec{Name: "--uid", Help: "Hang up the program in the window with this uid, in any session, rather than in the session and window given as arguments, or forget its exit status if it exited"})
+	sc.Add(cli.OptionSpec{Name: "--owner", Help: "Only if the client that attached to the window last had this :option:`kitten daemon run --owner`. Used by kitty when a window is closed."})
 	sc = parent.AddSubCommand(&cli.Command{
 		Name:             "list",
 		ShortDescription: "List the sessions of the daemon and their windows",

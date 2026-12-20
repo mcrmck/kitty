@@ -85,10 +85,19 @@ class DaemonWindow(NamedTuple):
     # restoring a session: it is attached even if attached in another
     # terminal, and its program is run again if it exited
     restore: bool = False
+    # Identifies this kitty window to the daemon, so that closing it does not
+    # end the program if another terminal took the window over since
+    owner: str = ''
 
     @classmethod
     def new(cls, domain: str, uid: str = '', kitty_session_name: str = '') -> 'DaemonWindow':
-        return cls(check_domain(domain), check_uid(uid) if uid else secrets.token_urlsafe(16), session_for_daemon(kitty_session_name), bool(uid))
+        return cls(
+            check_domain(domain),
+            check_uid(uid) if uid else secrets.token_urlsafe(16),
+            session_for_daemon(kitty_session_name),
+            bool(uid),
+            secrets.token_urlsafe(16),
+        )
 
     def wrap(self, argv: list[str], scrollback_lines: int | None = None) -> list[str]:
         # The command that runs argv in the window of the daemon, or attaches
@@ -97,6 +106,8 @@ class DaemonWindow(NamedTuple):
         ans = [kitten_exe(), 'daemon', 'run', f'--domain={self.domain}', f'--session={self.session}', f'--uid={self.uid}']
         if scrollback_lines is not None:
             ans.append(f'--scrollback={scrollback_lines}')
+        if self.owner:
+            ans.append(f'--owner={self.owner}')
         if self.restore:
             ans += ['--take-over', '--rerun']
         ans.append('--')
@@ -110,10 +121,14 @@ class DaemonWindow(NamedTuple):
         return ans['pid'], ans['foreground_pgid']
 
     def kill(self) -> None:
-        # Hang up the program in the window of the daemon, when the kitty window is closed
+        # Hang up the program in the window of the daemon, when the kitty
+        # window is closed, unless another terminal took the window over
+        cmd = [kitten_exe(), 'daemon', 'kill', f'--domain={self.domain}', f'--uid={self.uid}']
+        if self.owner:
+            cmd.append(f'--owner={self.owner}')
         try:
             p = subprocess.Popen(
-                [kitten_exe(), 'daemon', 'kill', f'--domain={self.domain}', f'--uid={self.uid}'],
+                cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

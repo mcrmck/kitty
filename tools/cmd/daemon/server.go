@@ -59,10 +59,10 @@ type daemon struct {
 }
 
 type exited_window struct {
-	session, name string
-	argv          []string
-	status        int
-	expires       time.Time
+	session, name, owner string
+	argv                 []string
+	status               int
+	expires              time.Time
 }
 
 // How long the exit status of a window is kept for a client that never comes
@@ -128,6 +128,8 @@ type client struct {
 	wait_for_ack atomic.Bool
 	// See request.KeepExitStatus
 	keep_exit_status bool
+	// See request.Owner
+	owner string
 }
 
 // How long a client has to acknowledge the exit of the program
@@ -214,7 +216,9 @@ type window struct {
 	// Whether the uid was given by the client
 	uid_given bool
 	// Set when a client killed it, then its exit status is not kept
-	killed  atomic.Bool
+	killed atomic.Bool
+	// The owner of the client that attached last, see request.Owner
+	owner   atomic.Pointer[string]
 	name    string
 	session *session
 	argv    []string
@@ -330,6 +334,13 @@ func (r reply_writer) Write(p []byte) (int, error) {
 // Run f in the loop of the window and wait for it, false if the loop has
 // ended. A client that holds up the loop for too long, by not reading what is
 // sent to it, is disconnected, so that another can take over the window.
+func (w *window) owner_name() string {
+	if o := w.owner.Load(); o != nil {
+		return *o
+	}
+	return ""
+}
+
 // Whether the loop of the window ended, after its program exited
 func (w *window) has_ended() bool {
 	select {
@@ -610,6 +621,7 @@ func (w *window) attach(c *client, size win_size, term terminal_info) {
 	if term.ColorScheme != "" {
 		w.color_scheme = term.ColorScheme
 	}
+	w.owner.Store(&c.owner)
 	if old := w.client; old != nil {
 		at_once := !old.queue(frame_detached, nil)
 		w.detach(old, at_once)
@@ -699,7 +711,7 @@ func (d *daemon) run_window(w *window) {
 }
 
 func (d *daemon) keep_exited(w *window, status int) {
-	e := &exited_window{session: w.session.name, name: w.name, argv: w.argv, status: status, expires: time.Now().Add(keep_exited_for)}
+	e := &exited_window{session: w.session.name, name: w.name, owner: w.owner_name(), argv: w.argv, status: status, expires: time.Now().Add(keep_exited_for)}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.exited[w.uid] = e
@@ -759,7 +771,7 @@ func (d *daemon) find_window(req *request) *window {
 }
 
 // The window with the uid or name of the request, or a new window, in which
-// case it is attached to by before_start and started is true
+// case it is attached to by before_start and started is true.
 func (d *daemon) find_or_run(req *request, before_start func(*window)) (w *window, started bool, err error) {
 	if req.Name != "" || req.Uid != "" {
 		d.run_mu.Lock()
@@ -790,6 +802,16 @@ func (d *daemon) exited_status(uid string) (status int, found bool) {
 		return e.status, true
 	}
 	return 0, false
+}
+
+// The owner of the client that attached last to the exited window with the uid
+func (d *daemon) exited_owner(uid string) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if e := d.exited[uid]; e != nil {
+		return e.owner
+	}
+	return ""
 }
 
 // The client acknowledged the exit status of the window with the uid. It is
@@ -882,7 +904,7 @@ func (d *daemon) handle(conn net.Conn) {
 	if err = json.Unmarshal(payload, &req); err != nil {
 		return
 	}
-	c := &client{conn: conn, keep_exit_status: req.KeepExitStatus}
+	c := &client{conn: conn, keep_exit_status: req.KeepExitStatus, owner: req.Owner}
 	reply := func(r response) { _ = c.send(frame_request, must_json(r)) }
 	if req.Version != protocol_version {
 		reply(response{Error: fmt.Sprintf(
@@ -921,7 +943,9 @@ func (d *daemon) handle(conn net.Conn) {
 				}
 			}
 			if req.Cmd == "kill" {
-				d.forget_exited(req.Uid)
+				if d.exited_owner(req.Uid) == req.Owner || req.Owner == "" {
+					d.forget_exited(req.Uid)
+				}
 			} else {
 				d.acknowledge_exited(req.Uid, req.KeepExitStatus)
 			}
@@ -997,6 +1021,10 @@ func (d *daemon) handle(conn net.Conn) {
 			return
 		}
 		if req.Cmd == "kill" {
+			if req.Owner != "" && w.owner_name() != req.Owner {
+				reply(response{Error: "The window was taken over by another terminal, its program was not ended"})
+				return
+			}
 			w.killed.Store(true)
 			_ = syscall.Kill(-w.cmd.Process.Pid, syscall.SIGHUP)
 			reply(response{})

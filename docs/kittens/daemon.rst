@@ -39,7 +39,8 @@ temporary directory.
 Quitting and restoring
 -------------------------
 
-Closing a window or tab ends its program, as it does for any window. Quitting
+Closing a window or tab ends its program, as it does for any window, unless
+another terminal attached to the window since, with :code:`--take-over`. Quitting
 kitty, kitty crashing or closing an OS window leaves the programs running,
 detached. They are attached to again when kitty restores a session saved with
 :ac:`save_as_session`, or the session saved when you log out. The session

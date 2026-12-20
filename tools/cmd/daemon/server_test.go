@@ -870,6 +870,66 @@ func TestDaemonWindowScrollback(t *testing.T) {
 	}
 }
 
+// Closing a kitty window ends its program only if no other terminal took the
+// window over since, see request.Owner
+func TestDaemonKillOwner(t *testing.T) {
+	dial := start_daemon(t)
+	size := win_size{Columns: 20, Lines: 5}
+	conn := dial()
+	resp, err := request_response(conn, request{Cmd: "run", Session: "s", Name: "w", Size: size, Owner: "a",
+		Argv: []string{"/bin/sh", "-c", `echo started; exec sleep 60`}})
+	if err != nil || resp.Error != "" {
+		t.Fatalf("run: %+v %v", resp, err)
+	}
+	read_until(t, conn, "started")
+	running := func() bool {
+		// the daemon exits after its last program
+		q, err := connect("test", "", false)
+		if err != nil {
+			return false
+		}
+		defer func() { _ = q.Close() }()
+		r, err := request_response(q, request{Cmd: "processes", Uid: resp.Uid})
+		return err == nil && r.Error == "" && syscall.Kill(r.Pid, 0) == nil
+	}
+	// whether it was killed
+	kill := func(owner string) bool {
+		q := dial()
+		defer func() { _ = q.Close() }()
+		_, err := request_response(q, request{Cmd: "kill", Uid: resp.Uid, Owner: owner})
+		return err == nil
+	}
+	// b takes the window over, a closing its window does not end the program
+	other := dial()
+	if r, err := request_response(other, request{Cmd: "attach", Uid: resp.Uid, Size: size, TakeOver: true, Owner: "b"}); err != nil || r.Error != "" {
+		t.Fatalf("attach: %+v %v", r, err)
+	}
+	if kill("a") {
+		t.Fatal("killed by the owner it was taken over from")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if !running() {
+		t.Fatal("the program was ended by the owner it was taken over from")
+	}
+	// b is the owner also after it detached
+	_ = other.Close()
+	time.Sleep(100 * time.Millisecond)
+	if kill("a") || !running() {
+		t.Fatal("killed by a after b detached")
+	}
+	if !kill("b") {
+		t.Fatal("not killed by its owner")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for running() {
+		if time.Now().After(deadline) {
+			t.Fatal("the program was not ended by its owner")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = conn.Close()
+}
+
 func TestDaemonKittyEnv(t *testing.T) {
 	dial := start_daemon(t)
 	conn := dial()

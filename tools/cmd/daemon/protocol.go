@@ -72,6 +72,11 @@ type request struct {
 	// For run: the number of lines of scrollback of a new window, rather than
 	// that of the daemon, see serve --scrollback
 	Scrollback *uint `json:"scrollback,omitempty"`
+	// For run and attach: who the client attaches for, such as a kitty
+	// window. For kill: end the program only if the client that attached last
+	// had this owner, so that closing a kitty window the program was taken
+	// over from does not end it.
+	Owner string `json:"owner,omitempty"`
 	// The colors of the terminal of the client and its replies to the
 	// queries the daemon answers for it while no client is attached, see
 	// query_terminal()

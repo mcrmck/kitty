@@ -443,13 +443,17 @@ class TestSessions(BaseTest):
         self.assertIn('--domain=work', saved)
         self.assertIn(f'--domain-uid={dw.uid}', saved)
         # restoring attaches to the window, or runs it again
-        self.ae(load(saved), DaemonWindow('work', dw.uid, 'main', True))
-        self.ae(load([*saved[:2], '--add-to-session=42', *saved[2:]]), DaemonWindow('work', dw.uid, 's42', True))
+        restored = cast(DaemonWindow, load(saved))
+        self.ae(restored._replace(owner=''), DaemonWindow('work', dw.uid, 'main', True))
+        # a new owner, so that closing the old window does not end the program it took over
+        self.assertTrue(restored.owner)
+        self.assertNotEqual(restored.owner, dw.owner)
+        self.ae(cast(DaemonWindow, load([*saved[:2], '--add-to-session=42', *saved[2:]]))._replace(owner=''), DaemonWindow('work', dw.uid, 's42', True))
         self.ae(
             DaemonWindow('work', 'u-1', 'main', True).wrap(['vim'])[2:],
             ['run', '--domain=work', '--session=main', '--uid=u-1', '--take-over', '--rerun', '--', 'vim'],
         )
-        self.ae(dw.wrap([])[-2:], [f'--uid={dw.uid}', '--'])
+        self.ae(dw.wrap([])[-3:], [f'--uid={dw.uid}', f'--owner={dw.owner}', '--'])
         # the domain of the source window
         for args, inherits in (
             (['launch', '--cwd=current'], True),
