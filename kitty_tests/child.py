@@ -12,7 +12,7 @@ from select import select
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from kitty.child import Child, KittyWrapper, children_of_process, cmdline_of_pid, cwd_of_process, memory_used_by_process_tree_rooted_at
+from kitty.child import Child, KittyWrapper, children_of_process, daemon_timed_out_until, cmdline_of_pid, cwd_of_process, memory_used_by_process_tree_rooted_at
 from kitty.constants import is_macos, kitten_exe, kitty_exe
 
 from .base import BaseTest
@@ -1039,6 +1039,7 @@ class DaemonWindowTest(BaseTest):
     def test_unanswering_daemon(self):
         # kitty asks the daemon while drawing, a daemon that does not answer,
         # as when it is stopped, is not asked again for a while
+        self.addCleanup(daemon_timed_out_until.clear)
         daemon = Mock()
         daemon.processes.side_effect = TimeoutError()
         master, slave = os.openpty()
@@ -1051,9 +1052,22 @@ class DaemonWindowTest(BaseTest):
             self.ae(c.foreground_pgrp(), os.tcgetpgrp(master))
             self.ae(c.root_pid, os.getpid())
         self.ae(daemon.processes.call_count, 1)
+        # nor for the other windows of its domain, when it timed out
+        other_daemon = Mock(domain=daemon.domain)
+        other = Child(['unused'], '/', daemon=other_daemon)
+        other.pid, other.child_fd = os.getpid(), master
+        self.ae(other.foreground_pgrp(), os.tcgetpgrp(master))
+        self.ae(other_daemon.processes.call_count, 0)
+        # an error for one window does not stop asking for the others
+        daemon_timed_out_until.clear()
+        daemon.processes.side_effect = OSError('No window')
+        c.daemon_unanswered_until = 0
+        self.assertIsNone(c.ask_daemon())
+        other_daemon.processes.return_value = (1, 2)
+        self.ae(other.ask_daemon(), (1, 2))
         c.daemon_unanswered_until = 0
         daemon.processes.side_effect = None
         daemon.processes.return_value = (123, 456)
         self.ae(c.foreground_pgrp(), 456)
         self.ae(c.daemon_pid, 123)
-        self.ae(daemon.processes.call_count, 2)
+        self.ae(daemon.processes.call_count, 3)

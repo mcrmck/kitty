@@ -448,6 +448,9 @@ class KittyWrapper(NamedTuple):
 child_counter = count()
 # Seconds before asking the daemon of a window again after it did not answer, see Child.ask_daemon()
 daemon_retry_after = 5.0
+# When the daemon of a domain timed out, so that each window in the domain
+# does not wait for it while drawing
+daemon_timed_out_until: dict[str, float] = {}
 
 
 class Child:
@@ -830,13 +833,19 @@ class Child:
         # The pid of the program in the window of the daemon and the foreground
         # process group of its pty. kitty asks while drawing, so after the
         # daemon did not answer, as when it is stopped or exited, it is not
-        # asked for a while.
-        if self.daemon is None or monotonic() < self.daemon_unanswered_until:
+        # asked for a while, nor, when it timed out, for the other windows of
+        # its domain.
+        if self.daemon is None:
+            return None
+        now = monotonic()
+        if now < self.daemon_unanswered_until or now < daemon_timed_out_until.get(self.daemon.domain, 0):
             return None
         try:
             ans = self.daemon.processes()
-        except Exception:
+        except Exception as e:
             self.daemon_pid, self.daemon_unanswered_until = None, monotonic() + daemon_retry_after
+            if isinstance(e, TimeoutError):
+                daemon_timed_out_until[self.daemon.domain] = self.daemon_unanswered_until
             return None
         self.daemon_pid = ans[0]
         return ans
