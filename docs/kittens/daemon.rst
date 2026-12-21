@@ -42,10 +42,24 @@ Quitting and restoring
 Closing a window or tab ends its program, as it does for any window, unless
 another terminal attached to the window since, with :code:`--take-over`. Quitting
 kitty, kitty crashing or closing an OS window leaves the programs running,
-detached. They are attached to again when kitty restores a session saved with
-:ac:`save_as_session`, or the session saved when you log out. The session
+detached. To attach to them again, run::
+
+    kitty --resume
+
+This attaches to all the detached windows, in the tabs and layouts they were
+in. If the detached windows are in more than one domain, it shows a list of the
+sessions of the daemons to choose from. kitty saves the tabs and layouts of the
+windows in domains in its cache directory shortly after a window in a domain is
+created or closed, and when an OS window is closed or kitty quits, so after a
+crash only the changes to the layout since then are lost. Detached windows
+kitty has no saved layout for get a tab each.
+
+The windows are also attached to again when kitty restores a session saved
+with :ac:`save_as_session`, or the session saved when you log out. The session
 records the domain and uid of the window, so restoring it attaches to the window
-of the daemon, or runs the program again if it has exited.
+of the daemon, or runs the program the window was created with again if it has
+exited, as for a window that is not in a domain. :option:`kitty --resume` never
+runs anything again.
 
 To see the windows of a domain and attach to them from any terminal::
 

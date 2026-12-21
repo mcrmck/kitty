@@ -88,15 +88,19 @@ class DaemonWindow(NamedTuple):
     # Identifies this kitty window to the daemon, so that closing it does not
     # end the program if another terminal took the window over since
     owner: str = ''
+    # With restore, run the program again if it exited. Not for kitty
+    # --resume, which only attaches.
+    rerun: bool = True
 
     @classmethod
-    def new(cls, domain: str, uid: str = '', kitty_session_name: str = '') -> 'DaemonWindow':
+    def new(cls, domain: str, uid: str = '', kitty_session_name: str = '', rerun: bool = True) -> 'DaemonWindow':
         return cls(
             check_domain(domain),
             check_uid(uid) if uid else secrets.token_urlsafe(16),
             session_for_daemon(kitty_session_name),
             bool(uid),
             secrets.token_urlsafe(16),
+            rerun,
         )
 
     def wrap(self, argv: list[str], scrollback_lines: int | None = None) -> list[str]:
@@ -109,7 +113,9 @@ class DaemonWindow(NamedTuple):
         if self.owner:
             ans.append(f'--owner={self.owner}')
         if self.restore:
-            ans += ['--take-over', '--rerun']
+            ans.append('--take-over')
+            if self.rerun:
+                ans.append('--rerun')
         ans.append('--')
         return ans + argv
 

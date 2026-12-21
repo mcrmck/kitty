@@ -396,6 +396,97 @@ class TestSessions(BaseTest):
         with self.assertRaisesRegex(ValueError, '--hold-after-ssh can only be supplied'):
             load(['launch', '--cwd=/tmp', '--hold-after-ssh', '/bin/true'])
 
+    def test_daemon_resume(self) -> None:
+        from kitty import daemon_resume as dr
+        from kitty.fast_data_types import get_options
+        from kitty.launch import LaunchSpec
+
+        self.set_options()
+        saved = """
+new_tab one
+layout tall
+launch --domain=work --domain-uid=u1
+launch --domain=work --domain-uid=u2
+focus
+new_tab two
+launch --domain=work --domain-uid=u3
+
+focus_tab 1
+"""
+        older = 'new_tab old\nlaunch --domain=work --domain-uid=u2\nlaunch --domain=other --domain-uid=u9'
+        layouts = [
+            dr.SavedLayout('new', 2, {'u1': 'work', 'u2': 'work', 'u3': 'work'}, saved),
+            dr.SavedLayout('old', 1, {'u2': 'work', 'u9': 'other'}, older),
+        ]
+
+        def detached(*uids: str, domain: str = 'work') -> list[dr.DetachedWindow]:
+            return [dr.DetachedWindow(domain, 'main', u, f'title {u}', f'/tmp/{u}') for u in uids]
+
+        def uids(s: Any) -> list[list[str]]:
+            return [[cast(LaunchSpec, w.launch_spec).opts.domain_uid for w in t.windows] for t in s.tabs]
+
+        # u1 is attached elsewhere, u4 is in no saved layout
+        first, rest = dr.sessions_for(detached('u2', 'u3', 'u4'), layouts)
+        self.ae(uids(first), [['u2'], ['u3']])
+        self.ae((first.active_tab_idx, first.focus_tab_spec, first.tabs[0].active_window_idx, first.tabs[0].name), (1, None, 0, 'one'))
+        self.ae(uids(rest), [['u4']])
+        spec = cast(LaunchSpec, rest.tabs[0].windows[0].launch_spec)
+        self.ae((spec.opts.domain, spec.opts.cwd, rest.tabs[0].name), ('work', '/tmp/u4', 'title u4'))
+        # resuming only attaches, a program that exited meanwhile is not run again
+        from kitty.launch import daemon_window_for_launch
+
+        for x in (first, rest):
+            for t in x.tabs:
+                for ws in t.windows:
+                    d = daemon_window_for_launch(cast(LaunchSpec, ws.launch_spec).opts, None, False, '')
+                    assert d is not None
+                    self.ae((d.restore, d.rerun), (True, False))
+                    self.assertIn('--take-over', d.wrap([]))
+                    self.assertNotIn('--rerun', d.wrap([]))
+        (plain,) = parse_session('launch --domain=work --domain-uid=u1', get_options())
+        d = daemon_window_for_launch(cast(LaunchSpec, plain.tabs[0].windows[0].launch_spec).opts, None, False, '')
+        assert d is not None
+        self.assertIn('--rerun', d.wrap([]))
+        # the first layout of a window wins, the layouts are newest first, see saved_layouts()
+        for order, name in ((layouts, 'one'), (layouts[::-1], 'old')):
+            (s,) = dr.sessions_for(detached('u2'), order)
+            self.ae((uids(s), s.tabs[0].name), ([['u2']], name))
+        # the focused tab is dropped
+        (s,) = dr.sessions_for(detached('u3'), layouts)
+        self.ae((uids(s), s.active_tab_idx), ([['u3']], 0))
+        # an OS window for each saved one
+        s, s2 = dr.sessions_for(detached('u2') + detached('u9', domain='other'), layouts)
+        self.ae((uids(s), s.active_tab_idx, uids(s2)), ([['u2']], 0, [['u9']]))
+        self.ae(len(dr.sessions_for(detached('u9', domain='other'), layouts)), 1)
+        # a uid of another domain is another window
+        self.ae(uids(dr.sessions_for(detached('u9'), layouts)[0]), [['u9']])
+        self.ae(dr.sessions_for([], layouts), [])
+
+        # one domain resumes it all, several are offered as choices
+        with patch.object(dr, 'saved_layouts', return_value=layouts), patch.object(dr, 'remove_stale_layouts'):
+            with patch.object(dr, 'find_detached', return_value=(detached('u2', 'u4'), {'work': {'u1', 'u2', 'u4'}})):
+                r = dr.prepare_resume()
+                self.ae((len(r.sessions), r.choices, r.error), (2, [], ''))
+            with patch.object(dr, 'find_detached', return_value=(detached('u2') + detached('u9', domain='other'), {})):
+                r = dr.prepare_resume()
+                self.ae(r.sessions, [])
+                self.ae([c[0] for c in r.choices], ['other: main (1 window)', 'work: main (1 window)', 'All of them (2 windows)'])
+                self.ae([sum(len(s.tabs) for s in c[1]) for c in r.choices], [1, 1, 2])
+            with patch.object(dr, 'find_detached', return_value=([], {'work': {'u1'}})):
+                self.assertIn('attached', dr.prepare_resume().error)
+            with patch.object(dr, 'find_detached', return_value=([], {})):
+                self.assertIn('no running daemons', dr.prepare_resume().error)
+
+        # files none of whose windows run are deleted, unless their daemon did not answer
+        with TemporaryDirectory() as tdir:
+            files = {}
+            for name, windows in (('live', {'a': 'work'}), ('dead', {'b': 'work', 'c': 'gone'}), ('unasked', {'d': 'mute'})):
+                files[name] = dr.SavedLayout(os.path.join(tdir, name), 0, windows, '')
+                Path(files[name].path).touch()
+            with patch.object(dr, 'running_domains', return_value=iter(('work', 'mute'))):
+                dr.remove_stale_layouts(files.values(), {'work': {'a'}})
+            self.ae(sorted(os.listdir(tdir)), ['live', 'unasked'])
+
     def test_saved_session_domain(self) -> None:
         from kitty.daemon import DaemonWindow, session_for_daemon
         from kitty.launch import LaunchSpec, launch

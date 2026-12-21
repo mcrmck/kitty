@@ -367,9 +367,18 @@ def _run_app(opts: Options, args: CLIOptions, bad_lines: Sequence[BadLine] = (),
         grab_keyboard(True)
     with cached_values_for(run_app.cached_values_name) as cached_values:
         startup_session_error: tuple[Exception, str] | None = None
-        restored = None if _is_panel_kitten else logout_snapshot_to_restore(opts, args)
+        resume = None
+        if getattr(args, 'resume', False) and not _is_panel_kitten:
+            from .daemon_resume import prepare_resume
+
+            resume = prepare_resume()
+            restored = None
+        else:
+            restored = None if _is_panel_kitten else logout_snapshot_to_restore(opts, args)
         if restored is not None and restored.sessions:
             startup_sessions = restored.sessions
+        elif resume is not None and resume.sessions:
+            startup_sessions = tuple(resume.sessions)
         else:
             try:
                 startup_sessions = tuple(create_sessions(opts, args, default_session=opts.startup_session))
@@ -432,6 +441,13 @@ def _run_app(opts: Options, args: CLIOptions, bad_lines: Sequence[BadLine] = (),
         # load_all_shaders() runs as a create_os_window() callback, before the
         # Boss exists, so any custom shader failures are reported only now.
         boss.show_custom_shader_errors()
+        if resume is not None:
+            if resume.choices:
+                from .daemon_resume import offer_choices
+
+                offer_choices(boss, resume)
+            elif resume.error:
+                boss.show_error(_('Nothing to resume'), resume.error)
         if startup_session_error:
             boss.show_error(
                 _('The startup session was invalid'),

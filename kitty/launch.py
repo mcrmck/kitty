@@ -935,7 +935,9 @@ def daemon_window_for_launch(opts: LaunchCLIOptions, source_window: Window | Non
         if opts.domain_uid:
             raise ValueError('--domain-uid needs --domain')
         return None
-    return DaemonWindow.new(domain, opts.domain_uid or '', kitty_session_name)
+    # not an option, set for the windows of kitty --resume, see sessions_for()
+    rerun = not getattr(opts, 'domain_attach_only', False)
+    return DaemonWindow.new(domain, opts.domain_uid or '', kitty_session_name, rerun)
 
 
 def apply_colors(window: Window, spec: Sequence[str]) -> None:

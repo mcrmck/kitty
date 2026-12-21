@@ -2717,6 +2717,11 @@ class Boss:
     def on_os_window_closed(
         self, os_window_id: int, x: int, y: int, viewport_width: int, viewport_height: int, was_maximized: bool, is_layer_shell: bool
     ) -> None:
+        if (tm := self.os_window_map.get(os_window_id)) is not None:
+            from .daemon_resume import save_os_window
+
+            # Its windows in domains are detached, for kitty --resume
+            save_os_window(tm)
         tm = self.os_window_map.pop(os_window_id, None)
         opts = get_options()
         if not is_layer_shell:
@@ -3550,7 +3555,11 @@ class Boss:
         self.set_update_check_process()
         self.update_check_process = None
         del self.child_monitor
+        from .daemon_resume import save_os_window
+
         for tm in self.os_window_map.values():
+            # Its windows in domains are detached, for kitty --resume
+            save_os_window(tm)
             tm.destroy(self.quit_close_event())
         self.os_window_map = {}
         destroy_global_data()

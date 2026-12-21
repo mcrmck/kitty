@@ -1479,6 +1479,11 @@ class Tab:  # {{{
                 import traceback
 
                 traceback.print_exc()
+        if daemon is not None:
+            from .daemon_resume import schedule_save
+
+            # for kitty --resume
+            schedule_save()
         return window
 
     def new_special_window(

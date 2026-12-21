@@ -451,6 +451,14 @@ Note that using this option means the command line arguments to kitty specifying
 a program to run are ignored.
 
 
+--resume
+type=bool-set
+Attach to the windows of the daemons of :option:`launch --domain` that are not
+attached in any terminal, such as after kitty quit or crashed, in the tabs and
+layouts they were in. If the windows are in more than one domain, offers a list
+of the sessions of the daemons to choose from. See :doc:`/kittens/daemon`.
+
+
 --hold
 type=bool-set
 Remain open, at a shell prompt, after child process exits. Note that this only

@@ -2738,6 +2738,10 @@ class Window:
             # Closing the window ends the program, as for any window. When
             # kitty quits or its OS window is closed it keeps running.
             d.kill()
+            from .daemon_resume import schedule_save
+
+            # for kitty --resume
+            schedule_save()
         abort_active_streams_from(window_id=self.id)
         if self.clear_progress_timer:
             remove_timer(self.clear_progress_timer)
